@@ -1,0 +1,400 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const h = require('./helpers.cjs');
+const { createWorkspaceTabs, WORKSPACE_TABS_KEY, isOwnedUri } = require('../lib/workspace-tabs');
+
+function state(initial = {}) {
+    const values = new Map(Object.entries(initial)), updates = [];
+    return {
+        updates,
+        get: (key, fallback) => values.has(key) ? structuredClone(values.get(key)) : fallback,
+        update: async (key, value) => { updates.push({ key, value: structuredClone(value) }); values.set(key, structuredClone(value)); },
+    };
+}
+
+function parseUri(text) {
+    const url = new URL(text);
+    return fixtureUri(decodeURIComponent(url.pathname), decodeURIComponent(url.search.slice(1)))
+        .with({ scheme: url.protocol.slice(0, -1), authority: url.host });
+}
+
+function fixtureUri(pathname, query) {
+    return h.uri(pathname, query).with({
+        toString() { return `${this.scheme}://${this.authority}${this.path}?${encodeURIComponent(this.query)}`; },
+    });
+}
+
+function owned(id) { return fixtureUri('/Codex', `codexOpen=${id}`); }
+function tab(uri, viewType = 'chatgpt.conversationEditor') { return { input: { uri, viewType } }; }
+function snapshot(tabs) { return { version: 1, tabs: tabs.map(([uri, viewColumn]) => ({ uri: uri.toString(), viewColumn })) }; }
+
+// Each fixture is a fresh VS Code process surface. Only the Memento is shared
+// across restarts; tab objects, listeners and commands are never reused.
+function processFixture(t, workspaceState, groups = [], options = {}) {
+    const tabListeners = new Set(), groupListeners = new Set(), calls = [], errors = [];
+    const tabGroups = {
+        all: groups,
+        onDidChangeTabs(fn) { tabListeners.add(fn); return { dispose: () => tabListeners.delete(fn) }; },
+        onDidChangeTabGroups(fn) { groupListeners.add(fn); return { dispose: () => groupListeners.delete(fn) }; },
+    };
+    let failing = options.fail;
+    const vscode = {
+        Uri: { parse: parseUri }, ViewColumn: { Active: -1 }, window: { tabGroups },
+        commands: { executeCommand: async (...args) => {
+            calls.push(args);
+            if (failing) throw new Error('injected openWith failure');
+            const [, uri, , openOptions] = args;
+            let group = tabGroups.all.find(item => item.viewColumn === openOptions.viewColumn);
+            if (!group) tabGroups.all.push(group = { viewColumn: openOptions.viewColumn, tabs: [] });
+            const opened = tab(uri);
+            group.tabs.push(opened);
+            for (const listener of tabListeners) listener({ opened: [opened], closed: [], changed: [] });
+        } },
+    };
+    const controller = createWorkspaceTabs(vscode, workspaceState, { initialState: options.initialState, onError: error => errors.push(error), closeDelayMs: 1500, beforeRestore: options.beforeRestore });
+    t.after(() => controller.dispose());
+    return {
+        controller, calls, errors, vscode,
+        setFailing: value => { failing = value; },
+        event(event) { for (const listener of tabListeners) listener({ opened: [], closed: [], changed: [], ...event }); },
+        groupEvent(event = {}) { for (const listener of groupListeners) listener(event); },
+    };
+}
+
+function nativeInstallation(t, details = false) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-workspace-test-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    for (const [file, content] of Object.entries({
+        'package.json': JSON.stringify({ version: 'test-1' }),
+        'out/extension.js': h.host,
+        'webview/assets/route-scope-a.js': h.route,
+        'webview/assets/app-main-a.js': h.table,
+        'webview/assets/use-navigate-to-local-conversation-a.js': h.hook,
+    })) {
+        fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+        fs.writeFileSync(path.join(dir, file), content);
+    }
+    h.load().api.patchCodex(dir);
+    const code = fs.readFileSync(path.join(dir, 'out/extension.js'), 'utf8');
+    return details ? { code, dir } : code;
+}
+
+function nativeProcess(code, savedRoutes) {
+    const host = h.runHost(code);
+    host.instance.globalState = {
+        getStored: async key => savedRoutes.get(key),
+        update: async (key, value) => savedRoutes.set(key, structuredClone(value)),
+    };
+    return host.instance;
+}
+
+test('a new host reopens both saved native documents with separate persisted routes', async t => {
+    const code = nativeInstallation(t), routes = new Map(), workspace = state();
+    const uris = [owned('first'), owned('second')];
+    const firstHost = nativeProcess(code, routes);
+    for (const [index, uri] of uris.entries()) {
+        const panel = { webview: {} };
+        await firstHost.resolveCustomEditor({ uri }, panel, {});
+        await firstHost.codexTabsSetRoute(panel, `/local/thread-${index}?view=${index}`, `thread-${index}`, 'local');
+    }
+    const first = processFixture(t, workspace, uris.map((uri, index) => ({ viewColumn: index + 1, tabs: [tab(uri)] })));
+    await first.controller.ready;
+    await first.controller.flush();
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), snapshot([[uris[0], 1], [uris[1], 2]]));
+    first.controller.dispose();
+
+    const second = processFixture(t, workspace);
+    await second.controller.ready;
+    assert.equal(second.calls.length, 2);
+    const secondHost = nativeProcess(code, routes);
+    assert.notEqual(firstHost, secondHost);
+    for (const [index, call] of second.calls.entries()) {
+        assert.equal(call[0], 'vscode.openWith');
+        assert.equal(call[1].toString(), uris[index].toString());
+        assert.equal(call[2], 'chatgpt.conversationEditor');
+        assert.equal(call[3].viewColumn, index + 1);
+        assert.equal(call[3].preview, false);
+        assert.equal(call[3].preserveFocus, true);
+        const panel = { webview: {} };
+        await secondHost.resolveCustomEditor({ uri: call[1] }, panel, {});
+        assert.equal(secondHost.editorPanels.get(panel).initialRoute, `/local/thread-${index}?view=${index}`);
+        assert.equal(panel.title, `Name thread-${index}`);
+    }
+});
+
+test('partial native restore reopens only the missing URI including pending text placeholders', async t => {
+    const a = owned('a'), b = owned('b');
+    const workspace = state({ [WORKSPACE_TABS_KEY]: snapshot([[a, 1], [b, 2]]) });
+    const existing = { input: { uri: a } }; // Native restore may still show a text placeholder.
+    const process = processFixture(t, workspace, [{ viewColumn: 1, tabs: [existing] }]);
+    await process.controller.ready;
+    assert.deepEqual(process.calls.map(call => call[1].toString()), [b.toString()]);
+    await process.controller.flush();
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), snapshot([[a, 1], [b, 2]]));
+});
+
+for (const closeAll of [false, true]) {
+    test(`intentional close of ${closeAll ? 'all tabs' : 'one tab'} survives another process`, async t => {
+        const a = owned('a'), b = owned('b'), groups = [{ viewColumn: 1, tabs: [tab(a), tab(b)] }];
+        const workspace = state(), first = processFixture(t, workspace, groups);
+        await first.controller.ready;
+        await first.controller.flush();
+        const closed = groups[0].tabs.splice(0, closeAll ? 2 : 1);
+        first.event({ closed });
+        await first.controller.flush();
+        first.controller.dispose();
+        const second = processFixture(t, workspace);
+        await second.controller.ready;
+        assert.deepEqual(second.calls.map(call => call[1].toString()), closeAll ? [] : [b.toString()]);
+    });
+}
+
+test('teardown close events followed by disposal preserve the last durable snapshot', async t => {
+    const a = owned('a'), b = owned('b'), workspace = state();
+    const groups = [{ viewColumn: 2, tabs: [tab(a), tab(b)] }];
+    const first = processFixture(t, workspace, groups);
+    await first.controller.ready;
+    await first.controller.flush();
+    const closed = groups[0].tabs.splice(0);
+    first.event({ closed });
+    first.groupEvent({ closed: groups.slice() });
+    first.controller.dispose();
+    const second = processFixture(t, workspace);
+    await second.controller.ready;
+    assert.deepEqual(second.calls.map(call => call[1].toString()), [a.toString(), b.toString()]);
+});
+
+test('rapid close and reopen and a column move retain the latest tab placement', async t => {
+    const a = owned('a'), workspace = state(), firstTab = tab(a);
+    const groups = [{ viewColumn: 1, tabs: [firstTab] }];
+    const process = processFixture(t, workspace, groups);
+    await process.controller.ready;
+    groups[0].tabs = [];
+    process.event({ closed: [firstTab] });
+    const reopened = tab(a);
+    groups.push({ viewColumn: 3, tabs: [reopened] });
+    process.event({ opened: [reopened] });
+    process.groupEvent({ changed: [groups[1]] });
+    await process.controller.flush();
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), snapshot([[a, 3]]));
+});
+
+test('a different workspace cannot resurrect tabs from another workspace', async t => {
+    const a = owned('a'), firstWorkspace = state(), secondWorkspace = state();
+    const first = processFixture(t, firstWorkspace, [{ viewColumn: 1, tabs: [tab(a)] }]);
+    await first.controller.ready;
+    await first.controller.flush();
+    const second = processFixture(t, secondWorkspace);
+    await second.controller.ready;
+    assert.deepEqual(second.calls, []);
+    assert.deepEqual(firstWorkspace.get(WORKSPACE_TABS_KEY), snapshot([[a, 1]]));
+});
+
+test('foreign native, Bro and Claude tabs are not persisted or reopened', async t => {
+    const own = owned('owned');
+    const foreign = [h.uri('/local/native'), h.uri('/Codex'), owned('other-editor'),
+        h.uri('/Codex', 'codexOpen=bro').with({ scheme: 'bro' }),
+        h.uri('/Codex', 'codexOpen=claude').with({ scheme: 'claude-code' })];
+    const workspace = state(), process = processFixture(t, workspace, [{ viewColumn: 1,
+        tabs: [tab(own), ...foreign.map((uri, index) => tab(uri, index === 2 ? 'foreign.editor' : 'chatgpt.conversationEditor'))] }]);
+    await process.controller.ready;
+    await process.controller.flush();
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), snapshot([[own, 1]]));
+    process.controller.dispose();
+    const restarted = processFixture(t, workspace);
+    await restarted.controller.ready;
+    assert.deepEqual(restarted.calls.map(call => call[1].toString()), [own.toString()]);
+});
+
+test('an older install without a workspace snapshot cannot reconstruct lost document identities from route keys', async t => {
+    const workspace = state({ 'codex-tabs.route.v2:old-document': { path: '/local/old-thread' } });
+    const empty = processFixture(t, workspace);
+    await empty.controller.ready;
+    assert.deepEqual(empty.calls, []);
+    // Migration can begin only when a surviving owned document is observable.
+    empty.controller.dispose();
+    const survivor = owned('survivor');
+    const upgraded = processFixture(t, workspace, [{ viewColumn: 2, tabs: [tab(survivor)] }]);
+    await upgraded.controller.ready;
+    await upgraded.controller.flush();
+    upgraded.controller.dispose();
+    const restarted = processFixture(t, workspace);
+    await restarted.controller.ready;
+    assert.deepEqual(restarted.calls.map(call => call[1].toString()), [survivor.toString()]);
+});
+
+test('an openWith failure keeps missing documents durable for a later process retry', async t => {
+    const a = owned('a'), workspace = state({ [WORKSPACE_TABS_KEY]: snapshot([[a, 2]]) });
+    const failed = processFixture(t, workspace, [], { fail: true });
+    await failed.controller.ready;
+    await failed.controller.flush();
+    assert.equal(failed.calls.length, 1);
+    assert.ok(failed.errors.length > 0);
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), snapshot([[a, 2]]));
+    failed.controller.dispose();
+    const retry = processFixture(t, workspace);
+    await retry.controller.ready;
+    assert.deepEqual(retry.calls.map(call => call[1].toString()), [a.toString()]);
+});
+
+test('ownership requires the dedicated Codex home URI with a nonempty identity', () => {
+    assert.equal(isOwnedUri(owned('a')), true);
+    for (const uri of [h.uri('/Codex'), h.uri('/Codex', 'codexOpen='), h.uri('/local/id', 'codexOpen=a'), owned('a').with({ authority: 'foreign' }), owned('a').with({ scheme: 'file' })]) {
+        assert.equal(isOwnedUri(uri), false, uri.toString());
+    }
+});
+
+
+test('first-upgrade seed imports only validated owned documents and cannot override later closes', async t => {
+    const a = owned('seed');
+    const initialState = snapshot([[a, 2]]);
+    initialState.tabs.push(
+        { uri: 'file:///Codex?codexOpen=foreign', viewColumn: 1 },
+        { uri: 'openai-codex://foreign/Codex?codexOpen=foreign', viewColumn: 1 },
+        { uri: 'openai-codex://route/local/foreign?codexOpen=foreign', viewColumn: 1 },
+        { uri: 'openai-codex://route/Codex?codexOpen=', viewColumn: 1 },
+        { uri: 'not a URI', viewColumn: 1 },
+        { uri: owned('invalid-column').toString(), viewColumn: 0 },
+    );
+    const workspace = state(), first = processFixture(t, workspace, [], { initialState });
+    await first.controller.ready;
+    assert.deepEqual(first.calls.map(call => call[1].toString()), [a.toString()]);
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), snapshot([[a, 2]]));
+    const closed = first.vscode.window.tabGroups.all[0].tabs.splice(0);
+    first.event({ closed });
+    await first.controller.flush();
+    first.controller.dispose();
+    const second = processFixture(t, workspace, [], { initialState });
+    await second.controller.ready;
+    assert.deepEqual(second.calls, []);
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), snapshot([]));
+});
+
+test('malformed persisted inventory cannot cause foreign editor commands', async t => {
+    const invalid = { version: 1, tabs: [
+        null,
+        { uri: 'https://example.test/Codex?codexOpen=a', viewColumn: 1 },
+        { uri: owned('a').toString(), viewColumn: '1' },
+        { uri: owned('b').toString(), viewColumn: 10 },
+    ] };
+    const process = processFixture(t, state({ [WORKSPACE_TABS_KEY]: invalid }));
+    await process.controller.ready;
+    assert.deepEqual(process.calls, []);
+});
+
+function nativeCloseFixture(t) {
+    const host = h.runHost(nativeInstallation(t)), timers = new Map();
+    host.context.setTimeout = (callback, ms) => { const timer = { callback, ms }; timers.set(timer, timer); return timer; };
+    host.context.clearTimeout = timer => timers.delete(timer);
+    host.instance.codexTabsWatchClosedTabs();
+    return { ...host, timers, close: uri => host.closed[0]({ closed: [tab(uri)] }) };
+}
+
+test('native route cleanup is cancelled during host teardown', async t => {
+    const host = nativeCloseFixture(t), uri = owned('teardown'), key = 'codex-tabs.route.v2:' + uri.toString();
+    await host.instance.globalState.update(key, { path: '/local/retained' });
+    host.close(uri);
+    assert.equal(host.timers.size, 1);
+    assert.equal([...host.timers.keys()][0].ms, 1500);
+    for (const subscription of host.instance.subscriptions) subscription.dispose();
+    assert.equal(host.timers.size, 0);
+    assert.equal(host.store.get(key).path, '/local/retained');
+});
+
+test('native route cleanup clears an intentional close but protects a rapidly reopened URI', async t => {
+    const host = nativeCloseFixture(t), closed = owned('closed'), reopened = owned('reopened');
+    for (const uri of [closed, reopened]) {
+        await host.instance.globalState.update('codex-tabs.route.v2:' + uri.toString(), { path: '/local/retained' });
+        host.close(uri);
+    }
+    host.context.v.window.tabGroups.all = [{ tabs: [tab(reopened)] }];
+    for (const timer of [...host.timers.keys()]) timer.callback();
+    await Promise.resolve();
+    assert.equal(host.store.get('codex-tabs.route.v2:' + closed.toString()), undefined);
+    assert.equal(host.store.get('codex-tabs.route.v2:' + reopened.toString()).path, '/local/retained');
+});
+
+test('native route cleanup ignores foreign Codex documents', async t => {
+    const host = nativeCloseFixture(t), uri = h.uri('/local/native'), key = 'codex-tabs.route.v2:' + uri.toString();
+    await host.instance.globalState.update(key, { path: '/local/native' });
+    host.close(uri);
+    assert.equal(host.timers.size, 0);
+    assert.equal(host.store.get(key).path, '/local/native');
+});
+
+test('extension activation wires workspace recovery after a safe patch gate', async t => {
+    const installation = nativeInstallation(t, true);
+    fs.utimesSync(path.join(installation.dir, 'out/extension.js'), new Date(0), new Date(0));
+    const a = owned('activation'), workspace = state({ [WORKSPACE_TABS_KEY]: snapshot([[a, 2]]) });
+    const process = processFixture(t, workspace);
+    process.controller.dispose();
+    const disposable = () => ({ dispose() {} });
+    Object.assign(process.vscode, {
+        Disposable: class { constructor(dispose) { this.dispose = dispose; } },
+        extensions: { getExtension: () => ({ extensionPath: installation.dir, packageJSON: { version: 'test-1' } }), onDidChange: disposable },
+    });
+    process.vscode.commands.registerCommand = disposable;
+    Object.assign(process.vscode.window, { onDidChangeWindowState: disposable, showErrorMessage() {}, showWarningMessage: async () => undefined, showInformationMessage: async () => undefined });
+    const loaded = h.load(process.vscode, { setTimeout: callback => { queueMicrotask(callback); return {}; }, clearTimeout() {}, console: { error() {}, warn() {}, log() {} } });
+    t.after(() => loaded.api.deactivate());
+    loaded.api.activate({ workspaceState: workspace, subscriptions: [] });
+    await new Promise(setImmediate);
+    assert.deepEqual(process.calls.map(call => call[1].toString()), [a.toString()]);
+    await loaded.api.deactivate();
+});
+
+test('restore awaits the host patch gate before opening saved documents', async t => {
+    const uri = owned('gated'), workspace = state({ [WORKSPACE_TABS_KEY]: snapshot([[uri, 1]]) });
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const process = processFixture(t, workspace, [], { beforeRestore: () => gate });
+    await new Promise(setImmediate);
+    assert.deepEqual(process.calls, []);
+    release(true);
+    await process.controller.ready;
+    assert.deepEqual(process.calls.map(call => call[1].toString()), [uri.toString()]);
+});
+
+for (const throwing of [false, true]) {
+    test(`a ${throwing ? 'throwing' : 'false'} patch gate preserves missing inventory without opening`, async t => {
+        const uri = owned('blocked'), workspace = state({ [WORKSPACE_TABS_KEY]: snapshot([[uri, 1]]) });
+        const process = processFixture(t, workspace, [], { beforeRestore: async () => {
+            if (throwing) throw new Error('injected gate failure');
+            return false;
+        } });
+        await process.controller.ready;
+        await process.controller.flush();
+        assert.deepEqual(process.calls, []);
+        assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), snapshot([[uri, 1]]));
+        if (throwing) assert.equal(process.errors.length, 1);
+    });
+}
+
+test('already restored documents do not need a patch gate', async t => {
+    const uri = owned('present'), workspace = state({ [WORKSPACE_TABS_KEY]: snapshot([[uri, 1]]) });
+    const process = processFixture(t, workspace, [{ viewColumn: 1, tabs: [tab(uri)] }], {
+        beforeRestore: () => assert.fail('nothing is missing; gate must not run'),
+    });
+    await process.controller.ready;
+    assert.deepEqual(process.calls, []);
+    assert.deepEqual(process.errors, []);
+});
+
+test('unrelated tab and group events do not rewrite an unchanged snapshot', async t => {
+    const uri = owned('stable'), workspace = state();
+    const process = processFixture(t, workspace, [{ viewColumn: 1, tabs: [tab(uri)] }]);
+    await process.controller.ready;
+    await process.controller.flush();
+    const updates = workspace.updates.length;
+    process.event({ opened: [tab(h.uri('/local/foreign'))] });
+    process.event({ changed: [tab(uri)] });
+    process.groupEvent({ changed: [] });
+    await process.controller.flush();
+    assert.equal(workspace.updates.length, updates);
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), snapshot([[uri, 1]]));
+});
