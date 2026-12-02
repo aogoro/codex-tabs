@@ -1,0 +1,54 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const targets = require('../lib/targets');
+const { snapshot } = require('../lib/patch-engine');
+
+function locateBundles(dir) {
+    const assets = path.join(dir, 'webview', 'assets');
+    const { io } = snapshot();
+    return targets.withSnapshot(io, () => {
+        const route = targets.findRouteAssetFile(assets);
+        const names = {
+            route,
+            table: targets.findRouteTableFile(assets),
+            predicate: targets.findHomePredicateFile(assets, route),
+            navigate: targets.findNavigateFile(assets),
+        };
+        const files = { host: path.join(dir, 'out', 'extension.js') };
+        for (const [key, name] of Object.entries(names)) {
+            if (!name) throw new Error('Missing Codex bundle: ' + key);
+            files[key] = path.join(assets, name);
+        }
+        return files;
+    });
+}
+
+function checkBundles(files, wrapperPath) {
+    const read = file => fs.readFileSync(file, 'utf8');
+    const host = read(files.host);
+    const route = read(files.route);
+    const history = host.split('case"navigate-in-current-editor-tab":')[1]?.split('case"navigate-in-new-editor-tab":')[0] || '';
+    const wrapper = read(wrapperPath);
+    const command = wrapper.slice(wrapper.indexOf('async function openCodexTab('), wrapper.indexOf('async function addToThread'));
+    return {
+        separateHomeDocuments: wrapper.includes("Uri.file('/Codex')") && wrapper.includes('codexOpen=')
+            && command.includes("'vscode.openWith'") && command.includes('makeCodexNewTabUri()') && command.includes('preview: false'),
+        homeRoute: targets.routeHomeKindApplied(route, read(files.predicate), path.dirname(files.route)),
+        homeRouteTable: read(files.table).includes('path:`/Codex`'),
+        historyDispatch: /\.dispatchMessage\(`navigate-in-current-editor-tab`/.test(read(files.navigate)),
+        historyInSourcePanel: history.includes('findPanelByWebview') && history.includes('sendMessageToPanel') && history.includes('codexTabsSetRoute'),
+        routeBridge: route.includes('__codexTabsRouteBridgeV3') && route.includes('dispatchMessage(`codex-tabs-route-changed`'),
+        restoredRoute: host.includes('codexTabsKey:__tabsKey') && host.includes('codexTabsSetRoute('),
+        titleNotification: host.includes('this.codexTabsNameUpdated(') && host.includes('"thread/name/updated"'),
+        scopedSelection: host.includes('this.codexTabsLastPanel=') && host.includes('.sendMessageToPanel(__codexTabsScopedSelection,{type:"add-context-file"'),
+        panelIcon: targets.panelIconOnResolve(host) && targets.panelIconOnCreate(host),
+        titleIconDeduplicated: targets.titleIconDedupApplied(host),
+        homeFollower: targets.homeFollowerIsolated(host),
+        nativeSession: targets.hostAppViewIntact(host),
+        nativeLogos: !host.includes('/^\\/aip\\/connectors\\/[^/]+\\/logo\\?/.test('),
+    };
+}
+
+module.exports = { locateBundles, checkBundles };
