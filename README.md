@@ -1,6 +1,6 @@
 # Codex Tabs for Cursor
 
-Open Codex conversations in separate editor tabs. Select a conversation from the shared history to open it in the current tab. Reloading the window restores the last route of each tab. Local conversation titles follow Codex rename notifications.
+Open Codex conversations in separate editor tabs. Select a conversation from the shared history to open it in the current tab. Codex Tabs remembers the open tabs for each workspace. After a reload or restart it reopens any missing tabs in their editor groups and restores the last conversation in each one. Local conversation titles follow Codex rename notifications.
 
 Codex-чаты во вкладках Cursor. Выбор чата из общей истории меняет текущую вкладку. После перезагрузки окна каждая вкладка восстанавливает свой маршрут.
 
@@ -35,6 +35,8 @@ node scripts/verify-installed.js
 
 ## Updating
 
+When upgrading from a version that did not remember open tabs, you can import the current workspace’s saved editor layout before the first reload. On macOS, run `node scripts/capture-open-tabs.js "/path/to/your/open/workspace"` from the updated checkout. It reads the saved Codex Tabs document IDs and editor groups. Tabs from older releases that had no saved document ID need to be reopened from history once.
+
 Run `git pull --ff-only` in the linked checkout. After updating either extension, run the three verification and apply commands above, then reload the current window. OpenAI Codex loads its host code before Codex Tabs can apply changes during startup. The reload loads the patched host and webview together.
 
 Codex Tabs also checks for Codex updates while Cursor is running. It reports patches that no longer match the installed Codex build. To check a new build, start with the dry run below. If a previous release left unrecognized patches or a verified backup has changed, reinstall the matching official Codex extension before applying the new patches.
@@ -51,7 +53,7 @@ Run these commands from the checkout:
 | `node scripts/verify-installed.js` | Checks Cursor's registrations, the link to the checkout and the patch locations in the installed bundles. |
 | `node scripts/restore-backups.js` | Restores files owned by Codex Tabs from verified backups. For a lasting rollback, disable Codex Tabs first, run the command, then reload. |
 
-The compatibility checks were exercised on OpenAI Codex **26.1123.91003** for macOS arm64. For an interface check, open two Codex tabs, choose different conversations, change the conversation in one tab and reload the current window. Each tab should restore its own last conversation. Rename one local conversation to check its tab title. Remote routes preserve their host and query parameters.
+The compatibility checks were exercised on OpenAI Codex **26.1123.91003** and **26.1123.92249** for macOS arm64. For an interface check, open two Codex tabs, choose different conversations, change the conversation in one tab and reload the current window. Each tab should restore its own last conversation. Rename one local conversation to check its tab title. Remote routes preserve their host and query parameters.
 
 ## License
 
