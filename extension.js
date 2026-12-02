@@ -14,7 +14,6 @@ const targets = require('./lib/targets');
 
 const CODEX_CUSTOM_EDITOR = 'chatgpt.conversationEditor';
 const CODEX_EXT_ID = 'openai.chatgpt';
-const RESTORE_DELAY_MS = 700;
 const PATCH_MARKER = 'path:`/Codex`';
 // Codex keeps writing files for a moment after the extension registry reports
 // the update, hence the debounce before patching and the settle check after.
@@ -49,24 +48,28 @@ function historyCase(content, ids) {
         const panel = this.findPanelByWebview(__tabsView);
         if (panel) {
             const parsed = ${ids.parserFn}(${ids.uriFn}(route));
-            void this.codexTabsSetRoute(panel, route, parsed?.conversationId ?? null, "local");
+            void this.codexTabsSetRoute(panel, route, parsed?.conversationId ?? null, parsed?.hostId);
             this.sendMessageToPanel(panel, {type:"navigate-to-route", path:route, state:__tabsEvent.state});
         } else {
             await ${ids.ns}.commands.executeCommand("vscode.open", ${ids.uriFn}(route));
         }`);
 }
 
-function titleCases(content) {
-    return hostMessageCase(content, 'codex-route-local-thread', `
+function titleCases(content, ids) {
+    return hostMessageCase(content, 'codex-tabs-route-changed', `
         const panel = this.findPanelByWebview(__tabsView);
-        if (panel) await this.codexTabsSetRoute(panel, __tabsEvent.path, __tabsEvent.conversationId, __tabsEvent.hostId);
+        if (panel && typeof __tabsEvent.path === "string") {
+            const parsed = ${ids.parserFn}(${ids.uriFn}(__tabsEvent.path));
+            if (parsed) await this.codexTabsSetRoute(panel, parsed.path, parsed.conversationId, parsed.hostId);
+        }
     `);
 }
 
 // Embedded in the native provider: each custom document keeps its own route.
 function codexTabsMethods(ids) {
     return `
-    async codexTabsSetRoute(panel, route, id, hostId = "local") {
+    async codexTabsSetRoute(panel, route, id, hostId) {
+        hostId = hostId ?? "local";
         const entry = this.editorPanels.get(panel);
         if (!entry || typeof route !== "string" || !route.startsWith("/")) return;
         if (entry.initialRoute === route && entry.codexTabsThread === id && entry.codexTabsHost === hostId) return;
@@ -74,7 +77,7 @@ function codexTabsMethods(ids) {
         entry.codexTabsThread = id;
         entry.codexTabsHost = hostId;
         entry.codexTabsTitleSequence = (entry.codexTabsTitleSequence ?? 0) + 1;
-        panel.title = ${ids.titleDefault};
+        panel.title = ${ids.titleFn}(${ids.parserFn}(${ids.uriFn}(route))?.routeLabel);
         if (entry.codexTabsKey) try {
             await this.globalState.update(entry.codexTabsKey, {path:route, conversationId:id, hostId});
         } catch (error) {
@@ -245,8 +248,7 @@ async function addToThreadKeepExplorer() {
     const activeColumn = activeEditor && activeEditor.viewColumn;
     const activeSelection = activeEditor && activeEditor.selection;
 
-    await vscode.commands.executeCommand('chatgpt.addToThread');
-    await delay(RESTORE_DELAY_MS);
+    await vscode.commands.executeCommand('chatgpt.addToThread', { codexTabsKeepEditor: true });
     await vscode.commands.executeCommand('workbench.view.explorer');
 
     if (activeEditor) {
@@ -515,7 +517,6 @@ function patchHistoryNavigation(assetsDir, extensionPath, ids, report) {
         {
             id: 'history-click-current-panel',
             file: navigatePath,
-            required: false,
             marker: 'navigate-in-current-editor-tab',
             transform(content) {
                 if (content.includes('navigate-in-current-editor-tab')) return null;
@@ -530,7 +531,6 @@ function patchHistoryNavigation(assetsDir, extensionPath, ids, report) {
         {
             id: 'history-host-current-panel',
             file: extensionPath,
-            required: false,
             marker: null,
             verify(content) {
                 const handler = historyCase(content, ids);
@@ -685,22 +685,32 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 const at = original.indexOf('return{path:');
                 if (!param || at < 0) return null;
                 const label = `let __tabsLabel=null;const __tabsSegments=${param}.path.split("/");if(__tabsSegments[1]==="local"&&__tabsSegments.length>3)try{__tabsLabel=decodeURIComponent(__tabsSegments.slice(3).join("/"))}catch{};`;
-                const result = original.slice(0, at) + label + original.slice(at).replace('return{path:', 'return{routeLabel:__tabsLabel,path:');
+                const result = original.slice(0, at) + label + original.slice(at).replace('return{path:', `return{routeLabel:__tabsLabel,hostId:new URLSearchParams(${param}.query).get("hostId")??"local",path:`);
                 return content.slice(0, span[0]) + result + content.slice(span[1]);
             },
         },
         {
             id: 'route-title-bridge', file: routePath,
-            marker: '__codexTabsRouteBridgeV2',
+            marker: '__codexTabsRouteBridgeV3',
             transform(content) {
                 const dispatch = bus ? '__codexTabsBus' : discoverDispatcher(content);
                 if (!dispatch) return null;
-                const matches = [...content.matchAll(/\{conversationId:([\w$]+)\(([\w$]+)\),hostId:([\w$]+),pathname:([\w$]+),projectContext:[\w$]+,routeKind:`local-thread`,routeTemplate:[\w$]+,search:([\w$]+)\}/g)];
-                if (matches.length !== 1) return null;
-                const [, fn, raw, host, pathname, search] = matches[0];
-                const expression = `conversationId:(()=>{const __id=${fn}(${raw}),__path=${pathname}+${search},__key=JSON.stringify([__id,${host},__path]);${bus ? '__codexTabsBusInit();' : ''}if(globalThis.__codexTabsRouteBridgeV2!==__key){globalThis.__codexTabsRouteBridgeV2=__key;${dispatch}.dispatchMessage(\`codex-route-local-thread\`,{conversationId:__id,path:__path,hostId:${host}})}return __id})()`;
-                const at = matches[0].index + 1;
-                const result = content.slice(0, at) + expression + content.slice(at + `conversationId:${fn}(${raw})`.length);
+                const candidates = [...content.matchAll(/function [\w$]+\(\)\{let [^;]{0,2000};/g)].filter(match => {
+                    const nearby = content.slice(match.index, match.index + 16000);
+                    return nearby.indexOf('.useEffectEvent)') < 2000 && nearby.includes('.useEffectEvent)')
+                        && nearby.slice(0, nearby.indexOf('.useEffectEvent)')).lastIndexOf('function ') === 0
+                        && /[\w$]+\(`navigate-to-route`,/.test(nearby);
+                });
+                if (candidates.length !== 1) return null;
+                const head = candidates[0];
+                const end = findBraceSpanEnd(content, content.indexOf('{', head.index));
+                const body = content.slice(head.index, end + 1);
+                const location = /new URLSearchParams\(([\w$]+)\.search\)\.get\(`hostId`\)/.exec(body)?.[1];
+                const react = /\(0,([\w$]+)\.useEffect\)/.exec(body)?.[1];
+                if (!location || !react) return null;
+                const effect = `(0,${react}.useEffect)(()=>{${bus ? '__codexTabsBusInit();' : ''}${dispatch}.dispatchMessage(\`codex-tabs-route-changed\`,{path:${location}.pathname+${location}.search,__codexTabsRouteBridgeV3:true})},[${location}.pathname,${location}.search]);`;
+                const at = head.index + head[0].length;
+                const result = content.slice(0, at) + effect + content.slice(at);
                 return bus ? `import{n as __codexTabsBusInit,r as __codexTabsBus}from${JSON.stringify(bus)};` + result : result;
             },
         },
@@ -727,10 +737,11 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 const route = found[1];
                 const init = `this.codexTabsWatchClosedTabs();const __tabsKey="codex-tabs.route.v2:"+${doc}.uri.toString();let ${route}=${ids.parserFn}(${doc}.uri);const __saved=await this.globalState.getStored(__tabsKey);if(${route}&&__saved&&typeof __saved.path==="string"){const __restored=${ids.parserFn}(${doc}.uri.with({path:__saved.path.split("?")[0],query:__saved.path.includes("?")?__saved.path.slice(__saved.path.indexOf("?")+1):""}));if(__restored)${route}=__restored;}${panel}.title=${ids.titleFn}(${route}?.routeLabel);`;
                 method = replaceLiteral(method, found[0], init);
-                method = replaceLiteral(method, `initialRoute:${route}.path`, `initialRoute:${route}.path,codexTabsKey:__tabsKey,codexTabsThread:${route}.conversationId,codexTabsHost:__saved?.hostId??"local",codexTabsTitleSequence:0`);
+                method = replaceLiteral(method, `initialRoute:${route}.path`, `initialRoute:${route}.path,codexTabsKey:__tabsKey,codexTabsThread:${route}.conversationId,codexTabsHost:${route}.hostId??"local",codexTabsTitleSequence:0`);
                 const summary = /let\{summary:([\w$]+)\}=await this\.codexMcpConnection\.getConversationSummary\(([\w$]+)\);/;
                 const summaryMatch = summary.exec(method);
                 if (!summaryMatch) return null;
+                method = replaceLiteral(method, `if(${summaryMatch[2]}!=null)try{`, `if(${summaryMatch[2]}!=null&&(${route}.hostId??"local")==="local")try{`);
                 method = replaceLiteral(method, summaryMatch[0], `const __tabsResponse=await this.codexMcpConnection.request("thread/read",{threadId:${summaryMatch[2]},includeTurns:false});if(__tabsResponse.error)throw __tabsResponse.error;const __tabsThread=__tabsResponse.result?.thread;let ${summaryMatch[1]}={preview:__tabsThread?.name?.trim()||__tabsThread?.preview,modelProvider:__tabsThread?.modelProvider};`);
                 const titleAssign = new RegExp(`${escapeRegExp(panel)}\\.title=${escapeRegExp(ids.titleFn)}\\(([\\w$]+)\\)`);
                 method = method.replace(titleAssign, (_, value) => `this.editorPanels.get(${panel})?.codexTabsTitleSequence===0&&(${panel}.title=${ids.titleFn}(${value}??${route}.routeLabel))`);
@@ -746,9 +757,9 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
         },
         {
             id: 'host-title-message-handlers', file: extensionPath,
-            marker: 'case"codex-route-local-thread":',
+            marker: 'case"codex-tabs-route-changed":',
             transform(content) {
-                const handler = titleCases(content);
+                const handler = titleCases(content, ids);
                 return handler ? replaceLiteral(content, 'case"navigate-in-new-editor-tab":', handler + 'case"navigate-in-new-editor-tab":') : null;
             },
         },
@@ -759,6 +770,54 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 const re = /onRawNotification:([\w$]+)=>\{let\{method:([\w$]+),params:([\w$]+)\}=\1;/;
                 const match = re.exec(content);
                 return match ? replaceLiteral(content, match[0], match[0] + `this.codexTabsNameUpdated(${match[2]},${match[3]},"local");`) : null;
+            },
+        },
+    ], report);
+}
+
+function patchScopedSelection(extensionPath, report) {
+    return applyPatchGroup([
+        {
+            id: 'host-scoped-selection', file: extensionPath,
+            marker: '__codexTabsScopedSelection',
+            transform(content) {
+                const command = /registerCommand\("chatgpt.addToThread",async\(\)=>([\w$]+)\(([\w$]+)\)\)/.exec(content);
+                if (!command) return null;
+                const span = findFunctionSpan(content, command[1]);
+                if (!span) return null;
+                const original = content.slice(...span);
+                const provider = /^function [\w$]+\(([\w$]+)\)/.exec(original)?.[1];
+                if (!provider) return null;
+                const call = new RegExp(`([\\w$]+)\\(${escapeRegExp(provider)},([\\w$]+),\\{startLine:[\\w$]+,endLine:[\\w$]+\\}\\)`).exec(original);
+                if (!call) return null;
+                const helperSpan = findFunctionSpan(content, call[1]);
+                if (!helperSpan) return null;
+                const helper = content.slice(...helperSpan);
+                const params = /^function [\w$]+\(([\w$,]+)\)/.exec(helper)?.[1];
+                const deliver = /await ([\w$]+)\(\),([\w$]+)\.addContextFile\(([\w$]+)\)/.exec(helper);
+                if (!params || !deliver) return null;
+                let selected = original.replace(`(${provider})`, `(${provider},__tabsOptions)`);
+                selected = replaceLiteral(selected, call[0], call[0].slice(0, -1) + `,__tabsOptions?.codexTabsKeepEditor===true?${provider}.codexTabsLastPanel:undefined)`);
+                let wrapped = helper.replace(`(${params})`, `(${params},__tabsPanel)`);
+                wrapped = replaceLiteral(wrapped, deliver[0], `if(__tabsPanel&&${deliver[2]}.isPanelAlive(__tabsPanel)){const __codexTabsScopedSelection=__tabsPanel;${deliver[2]}.sendMessageToPanel(__codexTabsScopedSelection,{type:"add-context-file",file:${deliver[3]}});return} ` + deliver[0]);
+                let result = content.slice(0, helperSpan[0]) + wrapped + content.slice(helperSpan[1]);
+                const current = findFunctionSpan(result, command[1]);
+                result = result.slice(0, current[0]) + selected + result.slice(current[1]);
+                return replaceLiteral(result, command[0], `registerCommand("chatgpt.addToThread",async __tabsOptions=>${command[1]}(${command[2]},__tabsOptions))`);
+            },
+        },
+        {
+            id: 'host-track-selection-panel', file: extensionPath,
+            marker: 'this.codexTabsLastPanel=',
+            transform(content) {
+                const start = content.indexOf('setFocusedViewForWebview(');
+                if (start < 0) return null;
+                const end = findBraceSpanEnd(content, content.indexOf('{', start));
+                const method = content.slice(start, end + 1);
+                const assignment = /this\.focusedView=\{kind:"panel",panel:([\w$]+)\}/.exec(method);
+                if (!assignment) return null;
+                const next = replaceLiteral(method, assignment[0], `(this.codexTabsLastPanel=${assignment[1]},${assignment[0]})`);
+                return content.slice(0, start) + next + content.slice(end + 1);
             },
         },
     ], report);
@@ -784,6 +843,7 @@ function buildPatches(codexDir, io, report) {
             patchHistoryNavigation(assetsDir, extensionPath, ids, report);
             patchPanelLifecycle(extensionPath, ids, report);
             patchTabTitles(assetsDir, extensionPath, ids, report);
+            patchScopedSelection(extensionPath, report);
         });
     } finally { fs = previous; }
 }
