@@ -1,10 +1,10 @@
 # Codex Tabs for Cursor
 
-Open Codex conversations in separate editor tabs. Select a conversation from the shared history to open it in the current tab. Codex Tabs remembers the open tabs for each workspace. After a reload or restart it reopens any missing tabs in their editor groups and restores the last conversation in each one. Local conversation titles follow Codex rename notifications.
+Open Codex conversations in separate editor tabs. Select a conversation from the shared history to open it in the current tab. Codex Tabs remembers the open tabs for each workspace. After a reload or restart it reopens any missing tabs in their editor groups and restores the last conversation in each one. An empty tab shows the Codex icon and “Codex”. A conversation tab shows the conversation title without an icon. Local titles update when a conversation is renamed.
 
-Codex-чаты во вкладках Cursor. Выбор чата из общей истории меняет текущую вкладку. После перезагрузки окна каждая вкладка восстанавливает свой маршрут.
+Codex-чаты во вкладках Cursor. Выбор чата из общей истории меняет текущую вкладку. Пустая вкладка показывает значок и подпись «Codex». Во вкладке с диалогом видно его название без значка. После перезагрузки окна каждая вкладка восстанавливает свой диалог.
 
-This unofficial extension requires the [OpenAI Codex extension](https://marketplace.visualstudio.com/items?itemName=openai.chatgpt). Codex Tabs uses its custom editor and its existing connection to the Codex app server. It modifies installed Codex JavaScript bundles to add in-tab navigation, persistence and title updates. Connector icons use Codex's normal loading behaviour.
+This unofficial extension requires the [OpenAI Codex extension](https://marketplace.visualstudio.com/items?itemName=openai.chatgpt). Codex Tabs opens editor panels using the native Codex conversation interface and its existing connection to the Codex app server. It modifies installed Codex JavaScript bundles to add in-tab navigation, persistence and title updates. Connector icons use Codex's normal loading behaviour.
 
 | Command | macOS shortcut | Action |
 | --- | --- | --- |

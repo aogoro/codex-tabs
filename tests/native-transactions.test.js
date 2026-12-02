@@ -20,6 +20,7 @@ function installation(t, host = h.host) {
         'out/extension.js': host,
         'webview/assets/route-scope-a.js': h.route,
         'webview/assets/app-main-a.js': h.table,
+        'webview/assets/document-title-a.js': h.documentTitle,
         'webview/assets/use-navigate-to-local-conversation-a.js': h.hook,
     };
     for (const [file, text] of Object.entries(files)) {
@@ -166,7 +167,7 @@ test('remote route and query restore without a local thread read', async t => {
     await host.resolveCustomEditor(doc, restored, {});
     assert.equal(host.editorPanels.get(restored).initialRoute, '/remote/remote-id?hostId=server&view=1');
     assert.equal(host.editorPanels.get(restored).codexTabsHost, 'server');
-    assert.equal(restored.title, 'Codex');
+    assert.equal(restored.title, 'Conversation');
 });
 
 test('a rename wins over an older pending title read and affects only its host', async t => {
@@ -194,7 +195,7 @@ test('a closed panel cannot receive a pending title read', async t => {
     host.editorPanels.delete(p);
     read.resolve({ result: { thread: { name: 'Too late' } } });
     await pending;
-    assert.equal(p.title, 'Codex');
+    assert.equal(p.title, 'Conversation');
 });
 
 test('verifier fails when the native home URI changes despite preserved markers', t => {
@@ -255,12 +256,13 @@ test('an early hotkey waits for patching and opens unique native non-preview hom
     const [first, second] = harness.calls;
     assert.equal(first[0], 'vscode.openWith');
     assert.equal(first[2], 'chatgpt.conversationEditor');
+    assert.equal(first[3].preview, false);
     assert.equal(first[1].path, '/Codex');
     assert.equal(first[1].authority, 'route');
     assert.equal(first[1].scheme, 'openai-codex');
     assert.match(first[1].query, /^codexOpen=.+/);
     assert.notEqual(first[1].toString(), second[1].toString());
-    assert.equal(first[3].preview, false);
+    assert.equal(first[3].preserveFocus, false);
     assert.equal(first[3].viewColumn, 3);
     assert.equal(second[3].viewColumn, 2);
 });
@@ -389,7 +391,7 @@ test('history with a remote host query never reads its thread on the local conne
     assert.deepEqual(reads, []);
     assert.equal(host.editorPanels.get(p).initialRoute, route);
     assert.equal(calls[0].message.path, route);
-    assert.equal(p.title, 'Codex');
+    assert.equal(p.title, 'Conversation');
     const restored = panel();
     await host.resolveCustomEditor(doc, restored, {});
     assert.equal(host.editorPanels.get(restored).initialRoute, route);
@@ -608,4 +610,79 @@ test('invalid webview JavaScript refuses the entire plan before backups or write
     assert.deepEqual(tree(f.dir), before);
     assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs')), false);
     assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs.lock')), false);
+});
+
+test('home, conversation, rename and restore update a mutable editor label and icon', async t => {
+    const { instance: host, context } = patchedHost(t);
+    const panels = [];
+    context.v.window.createWebviewPanel = (viewType, title) => {
+        const p = { viewType, title, webview: {}, dispose() { host.editorPanels.delete(this); } };
+        panels.push(p);
+        return p;
+    };
+    const doc = document(1), other = document(2);
+    const open = uri => host.codexTabsOpenDocument(uri, { viewColumn: 2 });
+    await Promise.all([open(doc.uri), open(doc.uri), open(other.uri)]);
+    assert.equal(panels.length, 2);
+    const [first, second] = panels;
+    assert.equal(first.title, 'Codex');
+    assert.match(first.iconPath.light, /blossom-black/);
+    const route = '/local/first?hostId=local';
+    await host.handleMessage(first.webview, { type: 'codex-tabs-route-changed', path: route });
+    assert.equal(first.title, 'Name first');
+    assert.equal(first.iconPath.id, 'codex-tabs-title-only');
+    const title = 'Провести аудит расширения и восстановить открытые диалоги';
+    host.codexTabsNameUpdated('thread/name/updated', { threadId: 'first', threadName: title }, 'local');
+    assert.equal(first.title, title);
+    assert.equal(second.title, 'Codex');
+    first.dispose();
+    await open(doc.uri);
+    const restored = panels[2];
+    assert.equal(restored.title, 'Name first');
+    assert.equal(restored.iconPath.id, 'codex-tabs-title-only');
+    await host.handleMessage(restored.webview, { type: 'codex-tabs-route-changed', path: '/Codex' });
+    await host.handleMessage(restored.webview, { type: 'codex-tabs-rendered-title', path: route, title: 'Too late' });
+    assert.equal(restored.title, 'Codex');
+    assert.match(restored.iconPath.dark, /blossom-white/);
+});
+
+test('remote titles survive restart before the restored webview mounts', async t => {
+    const { instance: host, store } = patchedHost(t), doc = document(1), opened = panel(), restored = panel();
+    await host.resolveCustomEditor(doc, opened, {});
+    const route = '/local/remote?hostId=ssh';
+    await host.handleMessage(opened.webview, { type: 'codex-tabs-route-changed', path: route });
+    await host.handleMessage(opened.webview, { type: 'codex-tabs-rendered-title', path: route, title: 'Удалённый диалог' });
+    await host.editorPanels.get(opened).codexTabsRouteWrite;
+    await host.resolveCustomEditor(doc, restored, {});
+    assert.equal(restored.title, 'Удалённый диалог');
+    assert.equal(restored.iconPath.id, 'codex-tabs-title-only');
+    await host.codexTabsSetRoute(restored, '/Codex', null, 'local');
+    assert.equal([...store.values()][0].title, undefined);
+});
+
+test('the hotkey opens a titled panel when the running host already has the patch', async t => {
+    const f = installation(t);
+    h.load().api.patchCodex(f.dir);
+    fs.utimesSync(path.join(f.dir, 'out/extension.js'), new Date(0), new Date(0));
+    const harness = commandHarness(t, f);
+    const ready = harness.api.helpers.openCodexTab(2);
+    harness.timers.shift().callback();
+    await ready;
+    assert.equal(harness.calls[0][0], 'codexTabs.openDocument');
+    assert.equal(harness.calls[0][2].viewColumn, 2);
+});
+
+test('importing the stock new tab carries its last conversation to an independent document', async t => {
+    const { instance: host, context, store } = patchedHost(t), opened = [];
+    context.v.window.createWebviewPanel = (viewType, title) => {
+        const p = { viewType, title, webview: {} }; opened.push(p); return p;
+    };
+    const destination = h.uri('/Codex', 'codexOpen=import-test');
+    const source = destination.with({ path: '/extension/panel/new', query: '' });
+    store.set('codex-tabs.route.v2:' + source.toString(), { path: '/local/old' });
+    await host.codexTabsOpenDocument(destination, { importNativeNew: true, viewColumn: 1 });
+    assert.equal(opened[0].title, 'Name old');
+    await host.codexTabsSetRoute(opened[0], '/local/changed', 'changed', 'local');
+    assert.equal(store.get('codex-tabs.route.v2:' + source.toString()).path, '/local/old');
+    assert.equal(store.get('codex-tabs.route.v2:' + destination.toString()).path, '/local/changed');
 });

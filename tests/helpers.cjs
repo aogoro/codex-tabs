@@ -19,6 +19,7 @@ const host = 'const scheme="openai-codex",auth="route",fallback="Codex";'
     + 'function uri(e){return v.Uri.file(e).with({scheme:scheme,authority:auth})}'
     + parser()
     + 'class Host{createEditorPanel(options){let p=v.window.createWebviewPanel("x",options.title??fallback,{viewColumn:1});return this.editorPanels.set(p,{initialRoute:"/"})}'
+    + 'async createNewPanel(){let u=uri("/extension/panel/new");await v.commands.executeCommand("vscode.openWith",u,"chatgpt.conversationEditor",{})}'
     + 'async resolveCustomEditor(e,r,n){let i=parse(e.uri);if(!i)return;this.editorPanels.set(r,{initialRoute:i.path});let a=null,c=i.conversationId;if(c!=null)try{let{summary:s}=await this.codexMcpConnection.getConversationSummary(c);let l=s.preview;r.title=title(l)}catch{}a!=null&&this.registerOnDidDisposeForWebviewPanel(r,a),this.initializeWebview(r),i.conversationId&&(async()=>{await this.previewLoader.fetchConversationPreviews()})()}'
     + 'async handleMessage(view,msg){switch(msg.type){case"navigate-in-new-editor-tab":{this.stock(msg);break}case"inbox-item-set-read-state":break}}'
     + 'createClientCoordinationSession(e){let{sessionId:s}=this.registerAppHostSessionForWebview(e);this.coordinationViews.set(e,s);let a=!1;return{sessionId:s}}disposeClientCoordinationForWebview(e){}'
@@ -32,6 +33,9 @@ const activeRouter = 'function ActiveRouter(){let location=useLocation();(0,R.us
 const route = 'const scope=atom(`RouteScope`,{key:1});function route(p){if(p===`/`||p===`/hotkey-window`)return{routeKind:`home`};return{routeKind:`other`}}' + threadRoute + activeRouter;
 const table = 'const table=[(0,R.jsx)(X,{path:`/`}),(0,R.jsx)(X,{path:`/projects`}),(0,R.jsx)(X,{path:`/extension/panel/new`})];';
 const hook = 'import{n as init,r as bus}from"./message-bus-a.js";init();bus.dispatchMessage(`navigate-in-new-editor-tab`,{});';
+
+const documentTitle = 'function byRoute(props){let loc=read(routeAtom),name=lookup(titleAtom,`${loc.value.pathname}${loc.value.search??``}`);return name}'
+    + 'function titleView(props){let memo=cache(),{title:name,nativeTitle:native}=props,s=native??name;(0,R.useEffect)(()=>{},[s]);return null}';
 
 function load(vscode = {}, extras = {}) {
     // Never consult the developer's Cursor registry from a test VM.
@@ -66,4 +70,4 @@ function runHost(code) {
     return { instance, context, calls, store, closed };
 }
 
-module.exports = { root, source, ids, parser, host, route, table, hook, threadRoute, activeRouter, load, uri, runHost };
+module.exports = { root, source, ids, parser, host, documentTitle, route, table, hook, threadRoute, activeRouter, load, uri, runHost };

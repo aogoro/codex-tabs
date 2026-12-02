@@ -20,7 +20,7 @@ const { patchRouteHome, patchTabTitles, patchHistoryNavigation, applyPatchSpec }
 function fixture(t, files) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-tabs-test-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), text);
+    for (const [name, text] of Object.entries({'document-title-a.js': helpers.documentTitle, ...files})) fs.writeFileSync(path.join(dir, name), text);
     return { dir, read: (name) => fs.readFileSync(path.join(dir, name), 'utf8') };
 }
 const table = 'const table=[(0,R.jsx)(X,{path:`/`}),(0,R.jsx)(X,{path:`/projects`}),(0,R.jsx)(X,{path:`/extension/panel/new`})];';
@@ -168,7 +168,7 @@ test('title bridge uses shared initialized dispatcher without duplicate injectio
     const messages = [];
     let initializes = 0;
     const executable = patched.replace(/import\{[^}]+\}from[^;]+;/, '');
-    const context = { atom: () => null, __codexTabsBusInit: () => initializes++, __codexTabsBus: { dispatchMessage: (...args) => messages.push(args) }, document: { querySelectorAll: () => [], body: null }, MutationObserver: class { observe() {} }, setTimeout: () => {}, URLSearchParams, useLocation: () => ({ pathname: '/local/id-1', search: '?view=1' }), R: { useEffectEvent: fn => fn, useEffect: fn => fn() }, Eg: () => {}, callback: () => {} };
+    const context = { atom: () => null, __codexTabsBusInit: () => initializes++, __codexTabsBus: { dispatchMessage: (...args) => messages.push(args) }, document: new EventTarget(), MutationObserver: class { observe() {} }, setTimeout: () => {}, URLSearchParams, useLocation: () => ({ pathname: '/local/id-1', search: '?view=1' }), R: { useEffectEvent: fn => fn, useEffect: fn => fn() }, Eg: () => {}, callback: () => {} };
     const result = vm.runInNewContext(executable + ';thread("id-1","local","/local/id-1","?view=1")', context);
     assert.equal(messages.length, 0, 'pure classification must not report navigation');
     vm.runInNewContext('ActiveRouter()', context);
@@ -253,4 +253,27 @@ test('history uses the originating panel, preserves the route and ignores stale 
     assert.equal(calls[2][1].query, 'hostId=local');
     host.stock = msg => assert.equal(msg.path, '/projects');
     await host.handleMessage(panel.webview, { type: 'navigate-in-new-editor-tab', path: '/projects' });
+});
+
+test('the current native page title reaches the correct router for either effect order and identical titles', t => {
+    const f = fixture(t, { 'host.js': helpers.host, 'route-scope-a.js': helpers.route,
+        'use-navigate-to-local-conversation-a.js': helpers.hook });
+    patchTabTitles(f.dir, path.join(f.dir, 'host.js'), helpers.ids, { skipped: [] });
+    const doc = new EventTarget(), events = [], cleanups = [];
+    let location = { pathname: '/local/a', search: '?hostId=remote' };
+    const context = vm.createContext({
+        document: doc, Event, read: () => ({ value: location }), routeAtom: {}, cache: () => [], atom: () => null,
+        __codexTabsBusInit() {}, __codexTabsBus: { dispatchMessage: (type, data) => events.push({ type, ...data }) },
+        useLocation: () => location, URLSearchParams, R: { useEffectEvent: f => f, useEffect: fn => cleanups.push(fn()) },
+        Eg() {}, callback() {},
+    });
+    vm.runInContext(f.read('document-title-a.js') + f.read('route-scope-a.js').replace(/import\{[^}]+\}from[^;]+;/, ''), context);
+    const title = () => vm.runInContext('titleView({title:"Одна тема"})', context);
+    const route = () => vm.runInContext('ActiveRouter()', context);
+    title(); route();
+    for (const cleanup of cleanups.splice(0)) cleanup?.();
+    location = { pathname: '/local/b', search: '?hostId=remote' };
+    route(); title();
+    assert.deepEqual(events.filter(e => e.type === 'codex-tabs-rendered-title').map(e => [e.path, e.title]),
+        [['/local/a?hostId=remote', 'Одна тема'], ['/local/b?hostId=remote', 'Одна тема']]);
 });
