@@ -398,3 +398,18 @@ test('unrelated tab and group events do not rewrite an unchanged snapshot', asyn
     assert.equal(workspace.updates.length, updates);
     assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), snapshot([[uri, 1]]));
 });
+
+test('a document closed while startup is pending stays closed after the gate opens', async t => {
+    const missing = owned('missing'), closing = owned('closing');
+    const workspace = state({ [WORKSPACE_TABS_KEY]: snapshot([[missing, 1], [closing, 1]]) });
+    const group = { viewColumn: 1, tabs: [tab(closing)] };
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const current = processFixture(t, workspace, [group], { beforeRestore: () => gate });
+    await new Promise(setImmediate);
+    current.event({ closed: group.tabs.splice(0) });
+    await current.controller.flush();
+    release(true);
+    await current.controller.ready;
+    assert.deepEqual(current.calls.map(call => call[1].toString()), [missing.toString()]);
+});
