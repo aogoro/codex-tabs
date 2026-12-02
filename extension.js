@@ -273,14 +273,6 @@ function defaultVerify(marker) {
     return (content) => content.includes(marker);
 }
 
-function replaceBetween(content, startAnchor, endAnchor, replacement) {
-    const start = content.indexOf(startAnchor);
-    if (start === -1) return null;
-    const end = content.indexOf(endAnchor, start + startAnchor.length);
-    if (end === -1) return null;
-    return content.substring(0, start) + replacement + content.substring(end);
-}
-
 // Exact `[start, end)` of a `function NAME(...){...}` declaration, by brace
 // balance. Ending a replacement at "the next function we know about" instead
 // silently deletes anything Codex emits in between: 26.803 inserted a live
@@ -1061,8 +1053,8 @@ function maybeRepatch() {
             vscode.window.showErrorMessage('Codex tab patch failed: ' + error.message);
             scheduleRetry();
             return false;
-        } finally { cycleInFlight = null; }
-    })();
+        }
+    })().finally(() => { cycleInFlight = null; });
     return cycleInFlight;
 }
 
