@@ -1,5 +1,12 @@
-const vscode = require('vscode');
-const fs = require('fs');
+let vscode;
+try { vscode = require('vscode'); }
+catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND' || !error.message.includes("'vscode'")) throw error;
+    vscode = null;
+}
+const nativeFs = require('fs');
+let fs = nativeFs;
+const patchEngine = require('./lib/patch-engine');
 const path = require('path');
 const { wrap } = require('node:module');
 const { Script } = require('node:vm');
@@ -13,9 +20,6 @@ const PATCH_MARKER = 'path:`/Codex`';
 // the update, hence the debounce before patching and the settle check after.
 const REPATCH_DEBOUNCE_MS = 3000;
 const INSTALL_SETTLE_MS = 1500;
-
-const TRANSPARENT_PNG_BASE64 =
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=';
 
 // Defined lazily at the local-thread route site, where the webview message
 // dispatcher (__DISPATCH__) is guaranteed to be in scope — the bundle wraps
@@ -139,13 +143,6 @@ function discoverHost(content) {
         ns:           m(`(${ID})\\.window\\.createWebviewPanel`),
         titleFn:      m(`function (${ID})\\([^)]*\\)\\{return [^}]*\\.substring\\(0,`),
         titleDefault: m(`title\\?\\?(${ID}),\\{viewColumn:`),
-        // The route uri builder. `[^{}]*` tolerates statements before the
-        // return — Codex 26.803 splits the query string off the path first —
-        // and the `.with({scheme:` tail is what separates it from the several
-        // unrelated `*.Uri.file` path helpers in the same bundle.
-        uriFn: schemeConst
-            ? m(`function (${ID})\\([^)]*\\)\\{[^{}]*return ${ID}\\.Uri\\.file\\([^)]*\\)\\.with\\(\\{scheme:${escapeRegExp(schemeConst)}`)
-            : null,
         parserFn:     m(`function (${ID})\\([^)]*\\)\\{let\\{scheme:[^,]+,authority:[^,]+,path:`),
         schemeConst,
         authConst:    m(`(${ID})="route"`),
@@ -203,7 +200,8 @@ async function openCodexTab(viewColumn) {
     // still filling up, and a missed one leaves the hotkey silently opening a
     // tab with stock host behaviour: no icon, no titles, history in new tabs.
     // Asking here costs one keystroke and only happens while the mismatch lasts.
-    const codexDir = targets.findCodexExtDir();
+    if (!(await maybeRepatch())) return;
+    const codexDir = registeredCodexDir();
     const pending = reloadRequired(codexDir, codexDir && targets.readCodexVersion(codexDir));
     if (pending) {
         const choice = await offerReload(pending.message, 'warning', 'Открыть как есть');
@@ -804,58 +802,80 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
     ], report);
 }
 
-function patchFetchNoise(extensionPath, report) {
-    return applyPatchGroup([
-        {
-            id: 'fetch-connector-logo-transparent-png',
-            file: extensionPath,
-            required: false,
-            marker: '/^\\/aip\\/connectors\\/[^/]+\\/logo\\?/.test(',
-            transform(content) {
-                const anchorRe = /let (\w+)=new AbortController;if\(this\.(\w+)\((\w+)\.requestId[^)]*\),/;
-                const m = anchorRe.exec(content);
-                if (!m) return null;
-                const [anchor, , setMethod, reqVar] = m;
-                const insertAfter = m.index + anchor.length;
-                const deleteMethod = setMethod.replace('set', 'delete');
-                const logoBlock = `/^\\/aip\\/connectors\\/[^/]+\\/logo\\?/.test(${reqVar}.url)){this.${deleteMethod}(${reqVar}.requestId);return{type:"fetch-response",responseType:"success",requestId:${reqVar}.requestId,status:200,headers:{"content-type":"image/png"},bodyJsonString:JSON.stringify({base64:"${TRANSPARENT_PNG_BASE64}",contentType:"image/png"})}}if(`;
-                const nextIf = content.indexOf(reqVar + '.url.startsWith(', insertAfter);
-                if (nextIf === -1) return null;
-                return content.substring(0, insertAfter) + logoBlock + content.substring(nextIf);
-            },
-        },
-    ], report);
-}
-
 // --- Main ---
 
-function patchCodex(codexDirOverride) {
-    const codexDir = codexDirOverride || targets.findCodexExtDir();
-    const report = { patched: false, skipped: [], codexVersion: null };
-    if (!codexDir) return report;
-    report.codexVersion = targets.readCodexVersion(codexDir);
+function registeredCodexDir() {
+    const extension = vscode && vscode.extensions.getExtension(CODEX_EXT_ID);
+    return targets.findCodexExtDir(extension && extension.extensionPath);
+}
 
-    const assetsDir = path.join(codexDir, 'webview', 'assets');
-    const extensionPath = path.join(codexDir, 'out', 'extension.js');
+function buildPatches(codexDir, io, report) {
+    const previous = fs;
+    fs = io;
+    try {
+        return targets.withSnapshot(io, () => {
+            const assetsDir = path.join(codexDir, 'webview', 'assets');
+            const extensionPath = path.join(codexDir, 'out', 'extension.js');
+            const host = fs.readFileSync(extensionPath, 'utf8');
+            const ids = requireDiscovery(discoverHost(host), 'host');
+            patchRouteHome(assetsDir, report);
+            patchHistoryNavigation(assetsDir, extensionPath, ids, report);
+            patchPanelLifecycle(extensionPath, ids, report);
+            patchTabTitles(assetsDir, extensionPath, ids, report);
+        });
+    } finally { fs = previous; }
+}
 
-    if (!fs.existsSync(extensionPath)) return report;
-    const hostContent = fs.readFileSync(extensionPath, 'utf8');
-    const ids = requireDiscovery(discoverHost(hostContent), 'host');
-
-    if (patchRouteHome(assetsDir, report)) report.patched = true;
-    if (patchHistoryNavigation(assetsDir, extensionPath, ids, report)) report.patched = true;
-    if (patchPanelLifecycle(extensionPath, ids, report)) report.patched = true;
-    if (patchTabTitles(assetsDir, extensionPath, ids, report)) report.patched = true;
-    if (patchFetchNoise(extensionPath, report)) report.patched = true;
-
+function planPatches(codexDir = registeredCodexDir()) {
+    if (!codexDir) throw new Error('Registered OpenAI Codex extension not found');
+    codexDir = path.resolve(codexDir);
+    const memory = patchEngine.snapshot();
+    const codexVersion = targets.withSnapshot(memory.io, () => targets.readCodexVersion(codexDir));
+    if (!codexVersion) throw new Error('Invalid Codex package manifest');
+    const report = { patched: false, skipped: [], codexVersion, files: [] };
+    const originals = patchEngine.originalFiles(codexDir, codexVersion, memory.io);
+    for (const [file, original] of originals) memory.io.writeFileSync(file, original);
+    const hostFile = path.join(codexDir, 'out', 'extension.js');
+    const currentHost = memory.io.readFileSync(hostFile, 'utf8');
+    if (!originals.has(hostFile) && /__codexNewTabTitleBridge|case"codex-route-local-thread"|initialRoute:"\/Codex"/.test(currentHost)) {
+        throw new Error('Unrecognised legacy Codex patches; reinstall Codex or restore its verified original files before retrying');
+    }
+    const io = Object.create(memory.io);
+    // Legacy helper calls must never create generic .bak files during planning.
+    io.copyFileSync = () => {};
+    buildPatches(codexDir, io, report);
+    for (const [file, before] of memory.reads) {
+        if (!file.endsWith('.js') || originals.has(file)) continue;
+        if (/__codexNewTabTitleBridge|case"codex-route-local-thread"|\{path:`\/Codex`/.test(before.toString('utf8'))) {
+            throw new Error('Unrecognised legacy Codex asset: ' + file + '; restore verified original files before retrying');
+        }
+    }
+    const adoptLegacy = originals.size > 0 && !nativeFs.existsSync(path.join(codexDir, '.codex-tabs', 'manifest.json'));
+    for (const [file, after] of memory.writes) {
+        const before = memory.reads.get(file).toString('utf8');
+        if (before !== after) report.files.push({ file, before, after });
+        if (!originals.has(file)) originals.set(file, before);
+    }
+    report.patched = report.files.length > 0;
+    const observations = [...memory.reads].map(([file, value]) => ({ file, before: value.toString('utf8') }));
+    Object.defineProperty(report, 'plan', { value: { codexDir, originals, observations, adoptLegacy } });
     return report;
+}
+
+function patchCodex(codexDir, { dryRun = false } = {}) {
+    const report = planPatches(codexDir);
+    if (dryRun || (!report.patched && !report.plan.adoptLegacy)) return report;
+    return patchEngine.commitPlan(report.plan.codexDir, report, report.plan.originals, report.plan.observations);
 }
 
 // --- Activation ---
 
 let patchedDir = null;      // install the last patch cycle ran against
 let warnedDriftDir = null;  // install we already warned needs a reload
-let cycleInFlight = false;
+let cycleInFlight = null;
+let patchedSignature = null;
+let retryCount = 0;
+let disposed = false;
 let repatchTimer = null;
 
 function offerReload(message, kind, extraChoice) {
@@ -950,46 +970,68 @@ function runPatchCycle(codexDir) {
 // arrives — patching a half-written bundle would leave it broken and the
 // marker check would not notice. Require the manifest to parse and the host
 // file's size to hold still; an unsettled install is retried on the next event.
-async function installSettled(codexDir) {
-    if (!targets.readCodexVersion(codexDir)) return false;
-    const extensionPath = path.join(codexDir, 'out', 'extension.js');
-    const sizeOf = () => {
-        try { return fs.statSync(extensionPath).size; } catch (_) { return -1; }
-    };
-    const before = sizeOf();
-    if (before <= 0) return false;
-    await delay(INSTALL_SETTLE_MS);
-    return sizeOf() === before;
+function installationSignature(codexDir) {
+    try {
+        return ['package.json', 'out/extension.js', 'webview/assets'].map((relative) => {
+            const stat = nativeFs.statSync(path.join(codexDir, relative));
+            return [stat.size, stat.mtimeMs, stat.ino].join(':');
+        }).join('|');
+    } catch (_) { return null; }
 }
 
-async function maybeRepatch() {
-    if (cycleInFlight) return;
-    const codexDir = targets.findCodexExtDir();
-    // The cheap gate: a readdir. Everything below only runs for an install we
-    // have not patched yet, so focus events cost next to nothing.
-    if (!codexDir || codexDir === patchedDir) return;
+async function installSettled(codexDir) {
+    if (!targets.readCodexVersion(codexDir)) return false;
+    const before = installationSignature(codexDir);
+    if (!before) return false;
+    await delay(INSTALL_SETTLE_MS);
+    return installationSignature(codexDir) === before;
+}
 
-    cycleInFlight = true;
-    try {
-        if (!(await installSettled(codexDir))) return;
-        patchedDir = codexDir;
-        runPatchCycle(codexDir);
-    } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error('[codex-new-tab] patch failed:', message);
-        vscode.window.showErrorMessage(`Codex tab patch failed: ${message}`);
-    } finally {
-        cycleInFlight = false;
-    }
+function scheduleRetry() {
+    if (disposed || retryCount >= 3 || repatchTimer) return;
+    retryCount++;
+    repatchTimer = setTimeout(() => {
+        repatchTimer = null;
+        void maybeRepatch();
+    }, REPATCH_DEBOUNCE_MS);
+}
+
+function maybeRepatch() {
+    if (disposed) return Promise.resolve(false);
+    if (cycleInFlight) return cycleInFlight;
+    const codexDir = registeredCodexDir();
+    const signature = codexDir && installationSignature(codexDir);
+    if (codexDir && codexDir === patchedDir && signature === patchedSignature) return Promise.resolve(true);
+    cycleInFlight = (async () => {
+        try {
+            if (!codexDir) throw new Error('Registered OpenAI Codex extension not found');
+            if (!(await installSettled(codexDir))) { scheduleRetry(); return false; }
+            if (disposed) return false;
+            runPatchCycle(codexDir);
+            patchedDir = codexDir;
+            patchedSignature = installationSignature(codexDir);
+            retryCount = 0;
+            return true;
+        } catch (error) {
+            console.error('[codex-new-tab] patch failed:', error.message);
+            vscode.window.showErrorMessage('Codex tab patch failed: ' + error.message);
+            scheduleRetry();
+            return false;
+        } finally { cycleInFlight = null; }
+    })();
+    return cycleInFlight;
 }
 
 function activate(context) {
+    disposed = false;
     context.subscriptions.push(
         vscode.commands.registerCommand('codexNewTab.home', openCodexTab),
         vscode.commands.registerCommand('codexNewTab.addToThread', addToThreadKeepExplorer),
     );
 
     const scheduleRepatch = () => {
+        retryCount = 0;
+        patchedSignature = null;
         if (repatchTimer) clearTimeout(repatchTimer);
         repatchTimer = setTimeout(() => {
             repatchTimer = null;
@@ -1007,6 +1049,7 @@ function activate(context) {
             if (state.focused) void maybeRepatch();
         }),
         new vscode.Disposable(() => {
+            disposed = true;
             if (repatchTimer) clearTimeout(repatchTimer);
             repatchTimer = null;
         }),
@@ -1015,6 +1058,10 @@ function activate(context) {
     void maybeRepatch();
 }
 
-function deactivate() {}
+function deactivate() {
+    disposed = true;
+    if (repatchTimer) clearTimeout(repatchTimer);
+    repatchTimer = null;
+}
 
-module.exports = { activate, deactivate };
+module.exports = { activate, deactivate, planPatches, patchCodex };
