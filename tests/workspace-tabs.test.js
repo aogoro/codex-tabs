@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const h = require('./helpers.cjs');
-const { createWorkspaceTabs, WORKSPACE_TABS_KEY, isOwnedUri } = require('../lib/workspace-tabs');
+const { createWorkspaceTabs, WORKSPACE_TABS_KEY, isOwnedUri, PANEL_PREFIX, OPEN_PANEL } = require('../lib/workspace-tabs');
 
 function state(initial = {}) {
     const values = new Map(Object.entries(initial)), updates = [];
@@ -30,7 +30,13 @@ function fixtureUri(pathname, query) {
 }
 
 function owned(id) { return fixtureUri('/Codex', `codexOpen=${id}`); }
-function tab(uri, viewType = 'chatgpt.conversationEditor') { return { input: { uri, viewType } }; }
+function tab(uri, viewType) {
+    if (viewType || !isOwnedUri(uri)) return { input: { uri, viewType: viewType || 'chatgpt.conversationEditor' } };
+    return { input: { viewType: 'mainThreadWebview-' + PANEL_PREFIX + encodeURIComponent(uri.toString()) } };
+}
+function panelUri(tab) {
+    return tab.input.uri || parseUri(decodeURIComponent(tab.input.viewType.split(PANEL_PREFIX)[1]));
+}
 function snapshot(tabs) { return { version: 1, tabs: tabs.map(([uri, viewColumn]) => ({ uri: uri.toString(), viewColumn })) }; }
 
 // Each fixture is a fresh VS Code process surface. Only the Memento is shared
@@ -39,6 +45,13 @@ function processFixture(t, workspaceState, groups = [], options = {}) {
     const tabListeners = new Set(), groupListeners = new Set(), calls = [], errors = [];
     const tabGroups = {
         all: groups,
+        async close(closed) {
+            const group = groups.find(g => g.tabs.includes(closed));
+            if (!group) return false;
+            group.tabs.splice(group.tabs.indexOf(closed), 1);
+            for (const listener of tabListeners) listener({ opened: [], closed: [closed], changed: [] });
+            return true;
+        },
         onDidChangeTabs(fn) { tabListeners.add(fn); return { dispose: () => tabListeners.delete(fn) }; },
         onDidChangeTabGroups(fn) { groupListeners.add(fn); return { dispose: () => groupListeners.delete(fn) }; },
     };
@@ -48,12 +61,14 @@ function processFixture(t, workspaceState, groups = [], options = {}) {
         commands: { executeCommand: async (...args) => {
             calls.push(args);
             if (failing) throw new Error('injected openWith failure');
-            const [, uri, , openOptions] = args;
+            if (options.delayVisible) return true;
+            const [, uri, openOptions] = args;
             let group = tabGroups.all.find(item => item.viewColumn === openOptions.viewColumn);
             if (!group) tabGroups.all.push(group = { viewColumn: openOptions.viewColumn, tabs: [] });
-            const opened = tab(uri);
+            const opened = { input: { viewType: 'mainThreadWebview-' + PANEL_PREFIX + encodeURIComponent(uri.toString()) } };
             group.tabs.push(opened);
             for (const listener of tabListeners) listener({ opened: [opened], closed: [], changed: [] });
+            return true;
         } },
     };
     const controller = createWorkspaceTabs(vscode, workspaceState, { initialState: options.initialState, onError: error => errors.push(error), closeDelayMs: 1500, beforeRestore: options.beforeRestore });
@@ -74,6 +89,7 @@ function nativeInstallation(t, details = false) {
         'out/extension.js': h.host,
         'webview/assets/route-scope-a.js': h.route,
         'webview/assets/app-main-a.js': h.table,
+        'webview/assets/document-title-a.js': h.documentTitle,
         'webview/assets/use-navigate-to-local-conversation-a.js': h.hook,
     })) {
         fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
@@ -114,12 +130,10 @@ test('a new host reopens both saved native documents with separate persisted rou
     const secondHost = nativeProcess(code, routes);
     assert.notEqual(firstHost, secondHost);
     for (const [index, call] of second.calls.entries()) {
-        assert.equal(call[0], 'vscode.openWith');
+        assert.equal(call[0], OPEN_PANEL);
         assert.equal(call[1].toString(), uris[index].toString());
-        assert.equal(call[2], 'chatgpt.conversationEditor');
-        assert.equal(call[3].viewColumn, index + 1);
-        assert.equal(call[3].preview, false);
-        assert.equal(call[3].preserveFocus, true);
+        assert.equal(call[2].viewColumn, index + 1);
+        assert.equal(call[2].preserveFocus, true);
         const panel = { webview: {} };
         await secondHost.resolveCustomEditor({ uri: call[1] }, panel, {});
         assert.equal(secondHost.editorPanels.get(panel).initialRoute, `/local/thread-${index}?view=${index}`);
@@ -289,6 +303,7 @@ test('malformed persisted inventory cannot cause foreign editor commands', async
 
 function nativeCloseFixture(t) {
     const host = h.runHost(nativeInstallation(t)), timers = new Map();
+    host.context.v.Uri.parse = parseUri;
     host.context.setTimeout = (callback, ms) => { const timer = { callback, ms }; timers.set(timer, timer); return timer; };
     host.context.clearTimeout = timer => timers.delete(timer);
     host.instance.codexTabsWatchClosedTabs();
@@ -458,14 +473,15 @@ test('every restored document keeps its own last conversation at different tab c
                 assert.deepEqual(next.errors, []);
                 assert.equal(next.calls.length, count - present);
                 const loaded = new Set();
-                await Promise.all(layout.flatMap(group => group.tabs.map(async ({ input }) => {
-                    const key = input.uri.toString();
+                await Promise.all(layout.flatMap(group => group.tabs.map(async tab => {
+                    const uri = panelUri(tab);
+                    const key = uri.toString();
                     const expected = documents.get(key);
                     assert.ok(expected && !loaded.has(key), 'unexpected or duplicate tab ' + key);
                     loaded.add(key);
                     assert.equal(group.viewColumn, expected.group);
                     const panel = { webview: {} };
-                    await newHost.resolveCustomEditor({ uri: input.uri }, panel, {});
+                    await newHost.resolveCustomEditor({ uri }, panel, {});
                     const entry = newHost.editorPanels.get(panel);
                     assert.equal(entry.initialRoute, '/local/' + expected.id + '?hostId=local');
                     assert.equal(entry.codexTabsThread, expected.id);
@@ -475,4 +491,40 @@ test('every restored document keeps its own last conversation at different tab c
             }
         });
     }
+});
+
+test('upgrade replaces only matching clean legacy editors after a panel opens successfully', async t => {
+    const uri = owned('legacy'), nativeNew = fixtureUri('/extension/panel/new', '');
+    const dirty = Object.assign(tab(owned('draft'), 'chatgpt.conversationEditor'), { isDirty: true });
+    const foreign = tab(h.uri('/local/other'), 'chatgpt.conversationEditor');
+    const group = { viewColumn: 2, isActive: true, tabs: [] };
+    const active = Object.assign(tab(uri, 'chatgpt.conversationEditor'), { group, isActive: true });
+    group.tabs.push(active, tab(nativeNew, 'chatgpt.conversationEditor'), dirty, foreign);
+    const failed = processFixture(t, state(), [group], { fail: true });
+    await failed.controller.ready;
+    assert.equal(group.tabs.length, 4);
+    assert.ok(group.tabs.includes(active));
+    failed.controller.dispose();
+    const upgraded = processFixture(t, state(), [group]);
+    await upgraded.controller.ready;
+    const imported = upgraded.calls[1][1];
+    assert.match(imported.query, /^codexOpen=import-/);
+    assert.equal(upgraded.calls[1][2].importNativeNew, true);
+    assert.equal(upgraded.calls[0][1].toString(), uri.toString());
+    assert.deepEqual(upgraded.calls.map(call => call[2].preserveFocus), [false, true]);
+    assert.deepEqual(group.tabs.filter(tab => tab.input.uri), [dirty, foreign]);
+    assert.deepEqual(group.tabs.slice(2).map(tab => panelUri(tab).toString()), [uri.toString(), imported.toString()]);
+});
+
+test('migration waits for the replacement to appear in the workbench before closing the original', async t => {
+    const uri = owned('late'), original = tab(uri, 'chatgpt.conversationEditor');
+    const group = { viewColumn: 1, tabs: [original] };
+    const process = processFixture(t, state(), [group], { delayVisible: true });
+    await process.controller.ready;
+    assert.deepEqual(group.tabs, [original]);
+    const replacement = tab(uri);
+    group.tabs.push(replacement);
+    process.event({ opened: [replacement] });
+    await new Promise(setImmediate);
+    assert.deepEqual(group.tabs, [replacement]);
 });

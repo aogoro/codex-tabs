@@ -16,6 +16,8 @@ function locateBundles(dir) {
             predicate: targets.findHomePredicateFile(assets, route),
             navigate: targets.findNavigateFile(assets),
         };
+        const title = targets.findFileByPrefix(assets, 'document-title-', '.js');
+        names.title = title;
         const files = { host: path.join(dir, 'out', 'extension.js') };
         for (const [key, name] of Object.entries(names)) {
             if (!name) throw new Error('Missing Codex bundle: ' + key);
@@ -34,13 +36,16 @@ function checkBundles(files, wrapperPath) {
     const command = wrapper.slice(wrapper.indexOf('async function openCodexTab('), wrapper.indexOf('async function addToThread'));
     return {
         separateHomeDocuments: wrapper.includes("Uri.file('/Codex')") && wrapper.includes('codexOpen=')
-            && command.includes("'vscode.openWith'") && command.includes('makeCodexNewTabUri()') && command.includes('preview: false'),
+            && command.includes("executeCommand(OPEN_PANEL,") && command.includes('makeCodexNewTabUri()'),
+        dynamicPanelLabels: host.includes('registerCommand("codexTabs.openDocument",') && host.includes('window.createWebviewPanel(type, "Codex"') && host.includes('panel.iconPath = {id:"codex-tabs-title-only"}'),
         homeRoute: targets.routeHomeKindApplied(route, read(files.predicate), path.dirname(files.route)),
         homeRouteTable: read(files.table).includes('path:`/Codex`'),
         historyDispatch: /\.dispatchMessage\(`navigate-in-current-editor-tab`/.test(read(files.navigate)),
         historyInSourcePanel: history.includes('findPanelByWebview') && history.includes('sendMessageToPanel') && history.includes('codexTabsSetRoute'),
         routeBridge: route.includes('__codexTabsRouteBridgeV3') && route.includes('dispatchMessage(`codex-tabs-route-changed`'),
         restoredRoute: host.includes('codexTabsKey:__tabsKey') && host.includes('codexTabsSetRoute('),
+        renderedTitle: read(files.title).includes('function __codexTabsUseTitleRoute()')
+            && route.includes('document.__codexTabsDocumentTitle') && host.includes('case"codex-tabs-rendered-title":'),
         titleNotification: host.includes('this.codexTabsNameUpdated(') && host.includes('"thread/name/updated"'),
         scopedSelection: host.includes('this.codexTabsLastPanel=') && host.includes('.sendMessageToPanel(__codexTabsScopedSelection,{type:"add-context-file"'),
         panelIcon: targets.panelIconOnResolve(host) && targets.panelIconOnCreate(host),
