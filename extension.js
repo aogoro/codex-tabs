@@ -393,12 +393,17 @@ function applyPatchSpec(spec, report) {
     if (verify && !verify(result)) return fail('verification failed after patch');
 
     // A broken CommonJS host prevents Codex and all its dependents from activating.
-    if (path.basename(file) === 'extension.js' && path.basename(path.dirname(file)) === 'out') {
+    if (!fs.deferHostValidation && path.basename(file) === 'extension.js' && path.basename(path.dirname(file)) === 'out') {
         try {
             new Script(wrap(result), { filename: file });
         } catch (error) {
             return fail(`invalid host JavaScript: ${error.message}`);
         }
+    }
+
+    if (!fs.deferHostValidation && file.endsWith('.js') && path.basename(path.dirname(file)) === 'assets') {
+        try { patchEngine.validateJavaScript([{ file, after: result }]); }
+        catch (error) { return fail('invalid webview JavaScript: ' + error.message); }
     }
 
     backupFile(file);
@@ -851,9 +856,13 @@ function buildPatches(codexDir, io, report) {
 function planPatches(codexDir = registeredCodexDir()) {
     if (!codexDir) throw new Error('Registered OpenAI Codex extension not found');
     codexDir = path.resolve(codexDir);
+    if (nativeFs.existsSync(patchEngine.safePath(codexDir, '.codex-tabs/journal.json'))) throw new Error('Pending transaction requires recovery before dry-run');
+    const fingerprint = patchEngine.implementationFingerprint();
     const memory = patchEngine.snapshot();
     const codexVersion = targets.withSnapshot(memory.io, () => targets.readCodexVersion(codexDir));
     if (!codexVersion) throw new Error('Invalid Codex package manifest');
+    const cached = patchEngine.fastReport(codexDir, codexVersion, fingerprint);
+    if (cached) return cached;
     const report = { patched: false, skipped: [], codexVersion, files: [] };
     const originals = patchEngine.originalFiles(codexDir, codexVersion, memory.io);
     for (const [file, original] of originals) memory.io.writeFileSync(file, original);
@@ -865,7 +874,18 @@ function planPatches(codexDir = registeredCodexDir()) {
     const io = Object.create(memory.io);
     // Legacy helper calls must never create generic .bak files during planning.
     io.copyFileSync = () => {};
+    io.deferHostValidation = true;
     buildPatches(codexDir, io, report);
+    try { patchEngine.validateJavaScript([...memory.writes].map(([file, after]) => ({ file, after }))); }
+    catch (_) {
+        // Retry with precise per-patch errors and optional-patch degradation.
+        memory.writes.clear();
+        for (const [file, original] of originals) memory.io.writeFileSync(file, original);
+        report.skipped.length = 0;
+        io.deferHostValidation = false;
+        buildPatches(codexDir, io, report);
+        patchEngine.validateJavaScript([...memory.writes].map(([file, after]) => ({ file, after })));
+    }
     for (const [file, before] of memory.reads) {
         if (!file.endsWith('.js') || originals.has(file)) continue;
         if (/__codexNewTabTitleBridge|case"codex-route-local-thread"|\{path:`\/Codex`/.test(before.toString('utf8'))) {
@@ -880,13 +900,15 @@ function planPatches(codexDir = registeredCodexDir()) {
     }
     report.patched = report.files.length > 0;
     const observations = [...memory.reads].map(([file, value]) => ({ file, before: value.toString('utf8') }));
-    Object.defineProperty(report, 'plan', { value: { codexDir, originals, observations, adoptLegacy } });
+    Object.defineProperty(report, 'plan', { value: { codexDir, originals, observations, adoptLegacy, fingerprint, refreshCache: originals.size > 0 && report.skipped.length === 0 } });
     return report;
 }
 
-function patchCodex(codexDir, { dryRun = false } = {}) {
+function patchCodex(codexDir = registeredCodexDir(), { dryRun = false } = {}) {
+    if (!codexDir) throw new Error('Registered OpenAI Codex extension not found');
+    if (!dryRun) patchEngine.recoverPending(codexDir);
     const report = planPatches(codexDir);
-    if (dryRun || (!report.patched && !report.plan.adoptLegacy)) return report;
+    if (dryRun || report.fastPath || (!report.patched && !report.plan.adoptLegacy && !report.plan.refreshCache)) return report;
     return patchEngine.commitPlan(report.plan.codexDir, report, report.plan.originals, report.plan.observations);
 }
 
