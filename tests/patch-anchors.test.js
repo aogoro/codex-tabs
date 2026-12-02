@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
+const helpers = require('./helpers.cjs');
 const { createRequire } = require('node:module');
 
 const root = process.env.CODEX_TABS_SOURCE_ROOT || path.resolve(__dirname, '..');
@@ -156,9 +157,9 @@ test('history refuses an unrelated sender when the route has only a message stri
 });
 
 test('title bridge uses shared initialized dispatcher without duplicate injection', (t) => {
-    const route = scope + 'function conv(x){return x}function route(x){return{conversationId:conv(x),pathname:x,routeKind:`local-thread`,extra:42}}';
+    const route = scope + helpers.threadRoute;
     const hook = 'import{n as $init,r as $bus}from"./message-bus-a.js";$init();$bus.dispatchMessage(`navigate-in-new-editor-tab`,{});';
-    const f = fixture(t, { 'route-scope-a.js': route, 'use-navigate-to-local-conversation-a.js': hook, 'host.js': 'nothing' });
+    const f = fixture(t, { 'route-scope-a.js': route, 'use-navigate-to-local-conversation-a.js': hook, 'host.js': helpers.host });
     const report = { skipped: [] };
     patchTabTitles(f.dir, path.join(f.dir, 'host.js'), { parserFn: 'parse', titleFn: 'title', ns: 'v', titleDefault: 'fallback', uriFn: 'uri', schemeConst: 'scheme', authConst: 'auth' }, report);
     const patched = f.read('route-scope-a.js');
@@ -169,10 +170,11 @@ test('title bridge uses shared initialized dispatcher without duplicate injectio
     let initializes = 0;
     const executable = patched.replace(/import\{[^}]+\}from[^;]+;/, '');
     const context = { atom: () => null, __codexTabsBusInit: () => initializes++, __codexTabsBus: { dispatchMessage: (...args) => messages.push(args) }, document: { querySelectorAll: () => [], body: null }, MutationObserver: class { observe() {} }, setTimeout: () => {} };
-    const result = vm.runInNewContext(executable + ';route("id-1")', context);
+    const result = vm.runInNewContext(executable + ';thread("id-1","local","/local/id-1","?view=1")', context);
     assert.equal(result.conversationId, 'id-1');
-    assert.equal(result.pathname, 'id-1');
-    assert.equal(result.extra, 42);
+    assert.equal(result.pathname, '/local/id-1');
+    assert.equal(result.search, '?view=1');
+    assert.equal(messages[0][1].path, '/local/id-1?view=1');
     assert.equal(initializes, 1);
     assert.equal(messages[0][0], 'codex-route-local-thread');
     patchTabTitles(f.dir, path.join(f.dir, 'host.js'), { parserFn: 'parse', titleFn: 'title', ns: 'v', titleDefault: 'fallback', uriFn: 'uri', schemeConst: 'scheme', authConst: 'auth' }, { skipped: [] });
@@ -182,12 +184,12 @@ test('title bridge uses shared initialized dispatcher without duplicate injectio
 
 for (const param of ['e', 'r', 'n', 'i', 's', 'a', '__codexTabsRouteScheme', '$uri']) {
     test(`title parser avoids collisions with parameter ${param}`, (t) => {
-        const host = `const __codexTabsRouteAuthority="openai-codex",routeAuth="route";function parse(${param}){let{scheme:origScheme,authority:origAuth,path:origPath}=${param};return null}`;
-        const f = fixture(t, { 'host.js': host });
+        const host = helpers.host.replace(helpers.parser(), helpers.parser(param));
+        const f = fixture(t, { 'host.js': host, 'route-scope-a.js': helpers.route, 'use-navigate-to-local-conversation-a.js': helpers.hook });
         const report = { skipped: [] };
         patchTabTitles(f.dir, path.join(f.dir, 'host.js'), {
             parserFn: 'parse', ns: 'v', titleFn: 'title', titleDefault: 'fallback', uriFn: 'uri',
-            schemeConst: '__codexTabsRouteAuthority', authConst: 'routeAuth',
+            schemeConst: 'scheme', authConst: 'auth',
         }, report);
         assert.ok(!report.skipped.some(({ id }) => id === 'host-title-route-label-parser'));
         const parse = vm.runInNewContext(f.read('host.js') + ';parse');
@@ -222,47 +224,32 @@ for (const required of [false, true]) {
 }
 
 test('history uses the originating panel, preserves the route and ignores stale thread titles', async (t) => {
-    const hook = 'bus.dispatchMessage(`navigate-in-new-editor-tab`,{});';
-    const stock = 'class Host{async handleMessage(view,msg){switch(msg.type){case"navigate-in-new-editor-tab":{this.stock(msg);break}case"inbox-item-set-read-state":break}}}';
-    const f = fixture(t, { 'host.js': stock, 'use-navigate-to-local-conversation-a.js': hook });
+    const f = fixture(t, { 'host.js': helpers.host, 'route-scope-a.js': helpers.route, 'use-navigate-to-local-conversation-a.js': helpers.hook });
     const hostPath = path.join(f.dir, 'host.js');
-    const ids = { titleFn: 'format', titleDefault: '"Codex"' };
-    patchHistoryNavigation(f.dir, hostPath, ids, { skipped: [] });
-    patchTabTitles(f.dir, hostPath, ids, { skipped: [] });
-    const host = vm.runInNewContext(f.read('host.js') + ';new Host()', { format: (title) => title });
-    const panel = {}, view = {}, sent = [], opened = [];
-    let releaseFirst;
-    const firstPreview = new Promise(resolve => { releaseFirst = resolve; });
-    host.editorPanels = new Map([[panel, {}]]);
-    host.findPanelByWebview = sender => sender === view ? panel : undefined;
-    host.isPanelAlive = candidate => candidate === panel;
-    host.sendMessageToPanel = (candidate, msg) => { assert.equal(candidate, panel); sent.push(msg); };
-    host.createEditorPanel = options => { opened.push(options); };
-    host.previewLoader = { fetchConversationPreviews: () => firstPreview };
+    patchHistoryNavigation(f.dir, hostPath, helpers.ids, { skipped: [] });
+    patchTabTitles(f.dir, hostPath, helpers.ids, { skipped: [] });
+    const { instance: host, calls } = helpers.runHost(f.read('host.js'));
+    const panel = { webview: {} };
+    host.editorPanels.set(panel, {});
+    const pending = new Map();
+    host.codexMcpConnection.request = (_, { threadId }) => new Promise(resolve => pending.set(threadId, resolve));
     const click = id => ({ type: 'navigate-in-current-editor-tab', path: '/local/' + id + '?hostId=local', state: { source: 'history' } });
-    const route = id => ({ type: 'codex-route-local-thread', conversationId: id });
-    const title = (id, value) => ({ type: 'codex-route-local-thread-title', conversationId: id, title: value });
-    await host.handleMessage(view, click('first'));
-    const pending = host.handleMessage(view, route('first'));
-    await host.handleMessage(view, click('second'));
-    host.previewLoader.fetchConversationPreviews = async () => new Map([['second', 'Second preview']]);
-    await host.handleMessage(view, route('second'));
+    await host.handleMessage(panel.webview, click('first'));
+    await host.handleMessage(panel.webview, click('second'));
+    pending.get('second')({ result: { thread: { name: 'Second preview' } } });
+    await new Promise(setImmediate);
     assert.equal(panel.title, 'Second preview');
-    host.codexMcpConnection = { request: async (method, params) => {
-        assert.equal(method, 'thread/read');
-        assert.equal(params.threadId, 'second');
-        return { result: { thread: { name: 'Second chat' } } };
-    } };
-    await host.handleMessage(view, title('second', 'Previous or unrelated visible heading'));
-    await host.handleMessage(view, title('first', 'Stale title'));
-    releaseFirst(new Map([['first', 'First chat']]));
-    await pending;
+    host.codexTabsNameUpdated('thread/name/updated', { threadId: 'second', threadName: 'Second chat' }, 'local');
+    host.codexTabsNameUpdated('thread/name/updated', { threadId: 'first', threadName: 'Stale title' }, 'local');
+    pending.get('first')({ result: { thread: { name: 'First chat' } } });
+    await new Promise(setImmediate);
     assert.equal(panel.title, 'Second chat');
-    assert.deepEqual(sent.map(m => m.path), [click('first').path, click('second').path]);
-    assert.equal(sent[1].state.source, 'history');
-    assert.equal(opened.length, 0);
+    assert.deepEqual(calls.map(c => c.message.path), [click('first').path, click('second').path]);
+    assert.equal(calls[1].message.state.source, 'history');
     await host.handleMessage({}, click('third'));
-    assert.equal(opened[0].initialRoute, click('third').path);
+    assert.equal(calls[2][0], 'vscode.open');
+    assert.equal(calls[2][1].path, '/local/third');
+    assert.equal(calls[2][1].query, 'hostId=local');
     host.stock = msg => assert.equal(msg.path, '/projects');
-    await host.handleMessage(view, { type: 'navigate-in-new-editor-tab', path: '/projects' });
+    await host.handleMessage(panel.webview, { type: 'navigate-in-new-editor-tab', path: '/projects' });
 });
