@@ -39,7 +39,9 @@ function findWorkspace(target, storageRoot) {
         if (!fs.existsSync(metadata)) continue;
         const { folder, workspace } = JSON.parse(fs.readFileSync(metadata, 'utf8'));
         const url = folder || workspace;
-        if (typeof url === 'string' && url.startsWith('file:') && path.resolve(fileURLToPath(url)) === target) matches.push(dir);
+        if (typeof url !== 'string' || !url.startsWith('file:')) continue;
+        const localPath = fileURLToPath(url);
+        if (fs.existsSync(localPath) && fs.realpathSync(localPath) === target) matches.push(dir);
     }
     if (matches.length !== 1) throw new Error('Expected exactly one saved Cursor workspace for the supplied path.');
     return matches[0];
