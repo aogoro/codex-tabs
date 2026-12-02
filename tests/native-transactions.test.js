@@ -59,6 +59,8 @@ test('dry-run plans all required changes without writing files or backups', t =>
     assert.equal(report.patched, true);
     assert.ok(report.files.length >= 4);
     assert.deepEqual(tree(f.dir), before);
+    assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs')), false);
+    assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs.lock')), false);
 });
 
 test('a late required title notification failure leaves the entire install untouched', t => {
@@ -66,6 +68,8 @@ test('a late required title notification failure leaves the entire install untou
     const before = tree(f.dir);
     assert.throws(() => h.load().api.patchCodex(f.dir), /required patch failed: host-title-name-notification/);
     assert.deepEqual(tree(f.dir), before);
+    assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs')), false);
+    assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs.lock')), false);
 });
 
 test('owned originals survive repeated application and restore exactly', t => {
@@ -92,7 +96,7 @@ test('a foreign generic backup is preserved and never used as an original', t =>
 
 test('an occupied transaction lock causes no writes and remains owned by its holder', t => {
     const f = installation(t);
-    fs.writeFileSync(path.join(f.dir, '.codex-tabs.lock'), 'another window');
+    fs.writeFileSync(path.join(f.dir, '.codex-tabs.lock'), JSON.stringify({ pid: process.pid, token: 'a'.repeat(32) }));
     const before = tree(f.dir);
     assert.throws(() => h.load().api.patchCodex(f.dir), /transaction is busy/);
     assert.deepEqual(tree(f.dir), before);
@@ -104,13 +108,16 @@ test('a write failure rolls back committed files and cleans only transaction sta
     const rename = fs.renameSync;
     let count = 0;
     fs.renameSync = (...args) => {
-        if (++count === 2) throw new Error('injected rename failure');
+        if (args[1].endsWith('.js') && ++count === 2) throw new Error('injected rename failure');
         return rename(...args);
     };
     try { assert.throws(() => h.load().api.patchCodex(f.dir), /injected rename failure/); }
     finally { fs.renameSync = rename; }
     assert.ok(count >= 3, 'the first committed file must be rolled back');
-    assert.deepEqual(tree(f.dir), before);
+    for (const [file, text] of Object.entries(before)) assert.equal(f.read(file), text);
+    assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs.lock')), false);
+    assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs/journal.json')), false);
+    assert.ok(fs.readdirSync(path.join(f.dir, '.codex-tabs')).some(file => file.endsWith('.original')), 'verified originals remain available after rollback');
 });
 
 test('a changed discovery input invalidates a prepared transaction before any write', t => {
@@ -196,7 +203,8 @@ test('verifier fails when the native home URI changes despite preserved markers'
     const wrapper = path.join(f.dir, 'wrapper.js');
     fs.writeFileSync(wrapper, fs.readFileSync(h.source, 'utf8'));
     const files = locateBundles(f.dir);
-    assert.ok(Object.values(checkBundles(files, wrapper)).every(Boolean));
+    const checks = checkBundles(files, wrapper);
+    assert.ok(Object.values(checks).every(Boolean), JSON.stringify(checks));
     fs.writeFileSync(wrapper, fs.readFileSync(h.source, 'utf8').replace("Uri.file('/Codex')", "Uri.file('/Broken')"));
     assert.equal(checkBundles(files, wrapper).separateHomeDocuments, false);
     fs.writeFileSync(path.join(f.dir, 'webview/assets/route-scope-a.js'), h.route);
@@ -359,4 +367,245 @@ test('linking refuses a registration outside the extension root without changing
     const before = tree(f.dir);
     assert.throws(() => linkCheckout(f.dir, cursor), /Install the Codex Tabs VSIX/);
     assert.deepEqual(tree(f.dir), before);
+});
+
+test('a null local host from the route bridge is normalized before title lookup', async t => {
+    const { instance: host } = patchedHost(t), p = panel();
+    host.editorPanels.set(p, {});
+    await host.codexTabsSetRoute(p, '/local/id?view=1', 'id', null);
+    assert.equal(host.editorPanels.get(p).codexTabsHost, 'local');
+    assert.equal(p.title, 'Name id');
+});
+
+test('history with a remote host query never reads its thread on the local connection', async t => {
+    const { instance: host, calls } = patchedHost(t), p = panel();
+    const doc = document(1);
+    await host.resolveCustomEditor(doc, p, {});
+    const reads = [];
+    host.codexMcpConnection.request = (...args) => { reads.push(args); return Promise.resolve({ result: { thread: { name: 'Wrong local title' } } }); };
+    const route = '/local/remote-id?hostId=server&view=1';
+    await host.handleMessage(p.webview, { type: 'navigate-in-current-editor-tab', path: route });
+    assert.equal(host.editorPanels.get(p).codexTabsHost, 'server');
+    assert.deepEqual(reads, []);
+    assert.equal(host.editorPanels.get(p).initialRoute, route);
+    assert.equal(calls[0].message.path, route);
+    assert.equal(p.title, 'Codex');
+    const restored = panel();
+    await host.resolveCustomEditor(doc, restored, {});
+    assert.equal(host.editorPanels.get(restored).initialRoute, route);
+    assert.equal(host.editorPanels.get(restored).codexTabsHost, 'server');
+    assert.deepEqual(reads, []);
+});
+
+function interruptCommit(f) {
+    const { spawnSync } = require('node:child_process');
+    const script = `
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const [root, installation] = process.argv.slice(1);
+        const rename = fs.renameSync;
+        fs.renameSync = (from, to) => {
+            rename(from, to);
+            if (to === path.join(installation, 'webview/assets/route-scope-a.js')) process.kill(process.pid, 'SIGKILL');
+        };
+        require(path.join(root, 'extension.js')).patchCodex(installation);
+    `;
+    const child = spawnSync(process.execPath, ['-e', script, h.root, f.dir], { encoding: 'utf8' });
+    assert.equal(child.signal, 'SIGKILL', child.stderr);
+    assert.notEqual(f.read('webview/assets/route-scope-a.js'), f.files['webview/assets/route-scope-a.js']);
+    assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs/journal.json')), true);
+}
+
+test('dry-run refuses a killed transaction without changing pending recovery files', t => {
+    const f = installation(t);
+    interruptCommit(f);
+    const before = tree(f.dir);
+    assert.throws(() => h.load().api.patchCodex(f.dir, { dryRun: true }), /pending|recovery|interrupted/i);
+    assert.deepEqual(tree(f.dir), before);
+});
+
+test('an interrupted commit is recovered before retry and originals remain restorable', t => {
+    const f = installation(t);
+    interruptCommit(f);
+    const report = h.load().api.patchCodex(f.dir);
+    assert.equal(report.patched, true);
+    assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs/journal.json')), false);
+    assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs.lock')), false);
+    engine.restoreOwnedBackups(f.dir);
+    for (const [file, text] of Object.entries(f.files)) assert.equal(f.read(file), text);
+});
+
+test('recovery preserves a foreign write and keeps all evidence for manual recovery', t => {
+    const f = installation(t);
+    interruptCommit(f);
+    fs.writeFileSync(path.join(f.dir, 'webview/assets/route-scope-a.js'), 'foreign write after crash');
+    const evidence = tree(f.dir);
+    assert.throws(() => h.load().api.patchCodex(f.dir), /changed|foreign|recovery|recover/i);
+    assert.equal(f.read('webview/assets/route-scope-a.js'), 'foreign write after crash');
+    for (const [file, text] of Object.entries(evidence)) {
+        if (file === '.codex-tabs.lock') continue;
+        assert.equal(f.read(file), text, 'must preserve recovery evidence: ' + file);
+    }
+});
+
+test('an unknown lock is preserved rather than reclaimed by age', t => {
+    const f = installation(t);
+    fs.writeFileSync(path.join(f.dir, '.codex-tabs.lock'), 'not an owned lock');
+    const before = tree(f.dir);
+    assert.throws(() => h.load().api.patchCodex(f.dir), /unrecognised/i);
+    assert.deepEqual(tree(f.dir), before);
+});
+
+test('tampered original backups block both apply and restore without writes', t => {
+    const f = installation(t), { api } = h.load();
+    api.patchCodex(f.dir);
+    const state = engine.readState(f.dir);
+    fs.writeFileSync(path.join(f.dir, state.files[0].backup), 'tampered original');
+    const before = tree(f.dir);
+    assert.throws(() => api.patchCodex(f.dir), /Backup integrity failed/);
+    assert.throws(() => engine.restoreOwnedBackups(f.dir), /Backup integrity failed/);
+    assert.deepEqual(tree(f.dir), before);
+});
+
+test('state and target symlinks are refused before their destinations can be written', t => {
+    const f = installation(t), outside = installation(t);
+    fs.symlinkSync(outside.dir, path.join(f.dir, '.codex-tabs'), 'dir');
+    const before = tree(outside.dir);
+    assert.throws(() => h.load().api.patchCodex(f.dir), /Symlinks are forbidden/);
+    assert.deepEqual(tree(outside.dir), before);
+    assert.throws(() => engine.safePath(f.dir, '../outside'), /Invalid backup path/);
+});
+
+test('an unchanged owned installation uses a verified fast path without asset discovery', t => {
+    const f = installation(t), { api } = h.load();
+    api.patchCodex(f.dir);
+    const readDir = fs.readdirSync;
+    fs.readdirSync = () => assert.fail('cached application must not rediscover all assets');
+    let report;
+    try { report = api.patchCodex(f.dir); }
+    finally { fs.readdirSync = readDir; }
+    assert.equal(report.fastPath, true);
+    assert.equal(report.patched, false);
+});
+
+for (const reason of ['implementation changed', 'version changed', 'incomplete patch', 'applied file changed']) {
+    test(`fast path is rejected when ${reason}`, t => {
+        const f = installation(t);
+        h.load().api.patchCodex(f.dir);
+        const state = engine.readState(f.dir);
+        let fingerprint = state.implementation, version = state.codexVersion;
+        if (reason === 'implementation changed') fingerprint = 'different implementation';
+        if (reason === 'version changed') version = 'different version';
+        if (reason === 'incomplete patch') {
+            state.complete = false;
+            fs.writeFileSync(path.join(f.dir, '.codex-tabs/manifest.json'), JSON.stringify(state));
+        }
+        if (reason === 'applied file changed') fs.appendFileSync(path.join(f.dir, state.files[0].file), '// external update');
+        const before = tree(f.dir);
+        assert.equal(engine.fastReport(f.dir, version, fingerprint), null);
+        assert.deepEqual(tree(f.dir), before);
+    });
+}
+
+test('disk registration takes precedence over a stale loaded extension path', t => {
+    const f = installation(t), filename = path.join(h.root, 'lib/targets.js');
+    const requireLocal = createRequire(filename);
+    const selected = path.join(f.dir, 'new-registration');
+    const context = { module: { exports: {} }, require: id => id === './registry'
+        ? { registeredExtension: () => ({ dir: selected, version: 'new-version' }) } : requireLocal(id) };
+    vm.runInNewContext(fs.readFileSync(filename, 'utf8'), context, { filename });
+    assert.equal(context.module.exports.findCodexExtDir(path.join(f.dir, 'stale-loaded-extension')), selected);
+});
+
+test('returning from a thread to home persists home for that native document', async t => {
+    const { instance: host, store } = patchedHost(t), doc = document(1), p = panel();
+    await host.resolveCustomEditor(doc, p, {});
+    await host.handleMessage(p.webview, { type: 'codex-tabs-route-changed', path: '/local/A?view=1' });
+    assert.equal(p.title, 'Name A');
+    await host.handleMessage(p.webview, { type: 'codex-tabs-route-changed', path: '/Codex' });
+    assert.equal(p.title, 'Codex');
+    const key = host.editorPanels.get(p).codexTabsKey;
+    assert.equal(store.get(key).path, '/Codex');
+    const restored = panel();
+    await host.resolveCustomEditor(doc, restored, {});
+    assert.equal(host.editorPanels.get(restored).initialRoute, '/Codex');
+    assert.equal(restored.title, 'Codex');
+});
+
+test('scoped selection reaches the last native editor panel without focusing the sidebar', async t => {
+    const { instance: host, context, calls, dir } = patchedHost(t);
+    const target = panel(), other = panel();
+    host.editorPanels.set(target, {});
+    host.editorPanels.set(other, {});
+    host.sidebarView = { webview: {} };
+    host.setFocusedViewForWebview(target.webview);
+    host.setFocusedViewForWebview(host.sidebarView.webview);
+    let sidebarFocus = 0;
+    context.Is = async () => { sidebarFocus++; };
+    context.Wqe = path;
+    context.v.window.activeTextEditor = {
+        document: { uri: { scheme: 'file', fsPath: path.join(dir, 'example.js') } },
+        selection: { start: { line: 2, character: 1 }, end: { line: 5, character: 0 } },
+    };
+    const addSelection = vm.runInContext('Gqe', context);
+    await addSelection(host, { codexTabsKeepEditor: true });
+    assert.equal(sidebarFocus, 0);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].panel, target);
+    assert.equal(calls[0].message.type, 'add-context-file');
+    assert.equal(calls[0].message.file.startLine, 3);
+    assert.equal(calls[0].message.file.endLine, 5);
+    assert.equal(calls[0].message.file.path, path.join(dir, 'example.js'));
+    assert.equal(host.focusedView.kind, 'sidebar');
+});
+
+test('the regular native selection command preserves its sidebar behavior', async t => {
+    const { instance: host, context, calls, dir } = patchedHost(t);
+    const target = panel();
+    host.editorPanels.set(target, {});
+    host.setFocusedViewForWebview(target.webview);
+    let sidebarFocus = 0;
+    const delivered = [];
+    context.Is = async () => { sidebarFocus++; };
+    context.Wqe = path;
+    context.v.window.activeTextEditor = {
+        document: { uri: { scheme: 'file', fsPath: path.join(dir, 'example.js') } },
+        selection: { start: { line: 0 }, end: { line: 0, character: 5 } },
+    };
+    host.addContextFile = file => delivered.push(file);
+    await vm.runInContext('Gqe', context)(host);
+    assert.equal(sidebarFocus, 1);
+    assert.equal(delivered.length, 1);
+    assert.equal(calls.length, 0);
+});
+
+test('Cmd+J requests scoped selection and restores the original editor without a delay', async t => {
+    const calls = [], original = { document: {}, viewColumn: 4, selection: {} };
+    const vscode = {
+        ViewColumn: { Active: -1 }, window: {
+            activeTextEditor: original,
+            showTextDocument: async (...args) => { calls.push(['showTextDocument', ...args]); },
+        },
+        commands: { executeCommand: async (...args) => { calls.push(args); } },
+    };
+    const { api } = h.load(vscode, { setTimeout: () => assert.fail('Cmd+J must not rely on a fixed delay') });
+    t.after(() => api.deactivate());
+    await api.helpers.addToThreadKeepExplorer();
+    assert.equal(calls[0][0], 'chatgpt.addToThread');
+    assert.equal(calls[0][1].codexTabsKeepEditor, true);
+    assert.equal(calls[1][0], 'workbench.view.explorer');
+    assert.equal(calls[2][0], 'showTextDocument');
+    assert.equal(calls[2][1], original.document);
+    assert.equal(calls[2][2].viewColumn, 4);
+    assert.equal(calls[2][2].selection, original.selection);
+});
+
+test('invalid webview JavaScript refuses the entire plan before backups or writes', t => {
+    const f = installation(t);
+    fs.appendFileSync(path.join(f.dir, 'webview/assets/route-scope-a.js'), 'const broken=;');
+    const before = tree(f.dir);
+    assert.throws(() => h.load().api.patchCodex(f.dir), /Invalid webview JavaScript/);
+    assert.deepEqual(tree(f.dir), before);
+    assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs')), false);
+    assert.equal(fs.existsSync(path.join(f.dir, '.codex-tabs.lock')), false);
 });

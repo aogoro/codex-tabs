@@ -9,7 +9,7 @@ const vm = require('node:vm');
 const helpers = require('./helpers.cjs');
 const { createRequire } = require('node:module');
 
-const root = process.env.CODEX_TABS_SOURCE_ROOT || path.resolve(__dirname, '..');
+const root = path.resolve(__dirname, '..');
 const source = path.join(root, 'extension.js');
 const nodeRequire = createRequire(source);
 const targets = nodeRequire('./lib/targets');
@@ -120,9 +120,9 @@ test('reapplying preserves original backups and creates no duplicate splice', (t
 test('history patches the local conversation hook, not site editing', (t) => {
     const site = 'site.dispatchMessage(`navigate-in-new-editor-tab`,{});';
     const hook = 'bus.dispatchMessage(`navigate-in-new-editor-tab`,{});';
-    const f = fixture(t, { 'a-site-edit-route.js': site, 'use-navigate-to-local-conversation-a.js': hook, 'host.js': 'nothing' });
+    const f = fixture(t, { 'a-site-edit-route.js': site, 'use-navigate-to-local-conversation-a.js': hook, 'host.js': helpers.host });
     assert.equal(targets.findNavigateFile(f.dir), 'use-navigate-to-local-conversation-a.js');
-    patchHistoryNavigation(f.dir, path.join(f.dir, 'host.js'), {}, { skipped: [] });
+    patchHistoryNavigation(f.dir, path.join(f.dir, 'host.js'), helpers.ids, { skipped: [] });
     assert.equal(f.read('a-site-edit-route.js'), site);
     assert.equal(f.read('use-navigate-to-local-conversation-a.js'), hook.replace('navigate-in-new-editor-tab', 'navigate-in-current-editor-tab'));
 });
@@ -131,13 +131,13 @@ for (const state of ['new', 'current']) {
     test(`merged history target stays stable from ${state} state`, (t) => {
         const route = inline + `bus.dispatchMessage(\`navigate-in-${state}-editor-tab\`,{});`;
         const site = 'site.dispatchMessage(`navigate-in-new-editor-tab`,{});';
-        const f = fixture(t, { 'app-initial-a.js': route, 'site-edit-route-a.js': site, 'host.js': 'nothing' });
+        const f = fixture(t, { 'app-initial-a.js': route, 'site-edit-route-a.js': site, 'host.js': helpers.host });
         assert.equal(targets.findNavigateFile(f.dir), 'app-initial-a.js');
-        patchHistoryNavigation(f.dir, path.join(f.dir, 'host.js'), {}, { skipped: [] });
+        patchHistoryNavigation(f.dir, path.join(f.dir, 'host.js'), helpers.ids, { skipped: [] });
         const patched = f.read('app-initial-a.js');
         assert.ok(patched.includes('bus.dispatchMessage(`navigate-in-current-editor-tab`'));
         assert.equal(targets.findNavigateFile(f.dir), 'app-initial-a.js');
-        patchHistoryNavigation(f.dir, path.join(f.dir, 'host.js'), {}, { skipped: [] });
+        patchHistoryNavigation(f.dir, path.join(f.dir, 'host.js'), helpers.ids, { skipped: [] });
         assert.equal(f.read('app-initial-a.js'), patched);
         assert.equal(f.read('site-edit-route-a.js'), site);
         assert.equal(fs.existsSync(path.join(f.dir, 'site-edit-route-a.js.bak')), false);
@@ -147,17 +147,16 @@ for (const state of ['new', 'current']) {
 test('history refuses an unrelated sender when the route has only a message string', (t) => {
     const route = inline + 'const event=`navigate-in-new-editor-tab`;';
     const site = 'site.dispatchMessage(`navigate-in-new-editor-tab`,{});';
-    const f = fixture(t, { 'app-initial-a.js': route, 'site-edit-route-a.js': site, 'host.js': 'nothing' });
+    const f = fixture(t, { 'app-initial-a.js': route, 'site-edit-route-a.js': site, 'host.js': helpers.host });
     assert.equal(targets.findNavigateFile(f.dir), null);
     const report = { skipped: [] };
-    patchHistoryNavigation(f.dir, path.join(f.dir, 'host.js'), {}, report);
-    assert.ok(report.skipped.some((s) => s.id === 'history-click-current-panel'));
+    assert.throws(() => patchHistoryNavigation(f.dir, path.join(f.dir, 'host.js'), helpers.ids, report), /required patch failed: history-click-current-panel/);
     assert.equal(f.read('site-edit-route-a.js'), site);
     assert.equal(fs.existsSync(path.join(f.dir, 'site-edit-route-a.js.bak')), false);
 });
 
 test('title bridge uses shared initialized dispatcher without duplicate injection', (t) => {
-    const route = scope + helpers.threadRoute;
+    const route = scope + helpers.threadRoute + helpers.activeRouter;
     const hook = 'import{n as $init,r as $bus}from"./message-bus-a.js";$init();$bus.dispatchMessage(`navigate-in-new-editor-tab`,{});';
     const f = fixture(t, { 'route-scope-a.js': route, 'use-navigate-to-local-conversation-a.js': hook, 'host.js': helpers.host });
     const report = { skipped: [] };
@@ -169,14 +168,16 @@ test('title bridge uses shared initialized dispatcher without duplicate injectio
     const messages = [];
     let initializes = 0;
     const executable = patched.replace(/import\{[^}]+\}from[^;]+;/, '');
-    const context = { atom: () => null, __codexTabsBusInit: () => initializes++, __codexTabsBus: { dispatchMessage: (...args) => messages.push(args) }, document: { querySelectorAll: () => [], body: null }, MutationObserver: class { observe() {} }, setTimeout: () => {} };
+    const context = { atom: () => null, __codexTabsBusInit: () => initializes++, __codexTabsBus: { dispatchMessage: (...args) => messages.push(args) }, document: { querySelectorAll: () => [], body: null }, MutationObserver: class { observe() {} }, setTimeout: () => {}, URLSearchParams, useLocation: () => ({ pathname: '/local/id-1', search: '?view=1' }), R: { useEffectEvent: fn => fn, useEffect: fn => fn() }, Eg: () => {}, callback: () => {} };
     const result = vm.runInNewContext(executable + ';thread("id-1","local","/local/id-1","?view=1")', context);
+    assert.equal(messages.length, 0, 'pure classification must not report navigation');
+    vm.runInNewContext('ActiveRouter()', context);
     assert.equal(result.conversationId, 'id-1');
     assert.equal(result.pathname, '/local/id-1');
     assert.equal(result.search, '?view=1');
     assert.equal(messages[0][1].path, '/local/id-1?view=1');
     assert.equal(initializes, 1);
-    assert.equal(messages[0][0], 'codex-route-local-thread');
+    assert.equal(messages[0][0], 'codex-tabs-route-changed');
     patchTabTitles(f.dir, path.join(f.dir, 'host.js'), { parserFn: 'parse', titleFn: 'title', ns: 'v', titleDefault: 'fallback', uriFn: 'uri', schemeConst: 'scheme', authConst: 'auth' }, { skipped: [] });
     assert.equal(f.read('route-scope-a.js'), patched);
     assert.equal(f.read('route-scope-a.js.bak'), route);
@@ -192,9 +193,9 @@ for (const param of ['e', 'r', 'n', 'i', 's', 'a', '__codexTabsRouteScheme', '$u
             schemeConst: 'scheme', authConst: 'auth',
         }, report);
         assert.ok(!report.skipped.some(({ id }) => id === 'host-title-route-label-parser'));
-        const parse = vm.runInNewContext(f.read('host.js') + ';parse');
+        const parse = vm.runInNewContext(f.read('host.js') + ';parse', { URLSearchParams });
         const uri = { scheme: 'openai-codex', authority: 'route', path: '/local/id/Hello%20world', query: 'view=1' };
-        assert.deepEqual({ ...parse(uri) }, { path: '/local/id/Hello%20world?view=1', conversationId: 'id', routeLabel: 'Hello world' });
+        assert.deepEqual({ ...parse(uri) }, { path: '/local/id/Hello%20world?view=1', conversationId: 'id', routeLabel: 'Hello world', hostId: 'local' });
         assert.equal(parse({ ...uri, scheme: 'other' }), null);
         assert.equal(parse({ ...uri, authority: 'other' }), null);
     });
