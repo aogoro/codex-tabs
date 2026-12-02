@@ -11,6 +11,7 @@ const path = require('path');
 const { wrap } = require('node:module');
 const { Script } = require('node:vm');
 const targets = require('./lib/targets');
+const { createWorkspaceTabs, WORKSPACE_TABS_KEY } = require('./lib/workspace-tabs');
 
 const CODEX_CUSTOM_EDITOR = 'chatgpt.conversationEditor';
 const CODEX_EXT_ID = 'openai.chatgpt';
@@ -79,7 +80,9 @@ function codexTabsMethods(ids) {
         entry.codexTabsTitleSequence = (entry.codexTabsTitleSequence ?? 0) + 1;
         panel.title = ${ids.titleFn}(${ids.parserFn}(${ids.uriFn}(route))?.routeLabel);
         if (entry.codexTabsKey) try {
-            await this.globalState.update(entry.codexTabsKey, {path:route, conversationId:id, hostId});
+            entry.codexTabsRouteWrite = (entry.codexTabsRouteWrite ?? Promise.resolve()).catch(()=>{}).then(
+                () => this.globalState.update(entry.codexTabsKey, {path:route, conversationId:id, hostId}));
+            await entry.codexTabsRouteWrite;
         } catch (error) {
             this.logger.warning("Unable to save Codex tab route", {safe:{}, sensitive:{error}});
         }
@@ -103,20 +106,25 @@ function codexTabsMethods(ids) {
     }
     codexTabsWatchClosedTabs() {
         if (this.codexTabsCloseWatcher) return;
+        const timers = new Set();
         this.codexTabsCloseWatcher = ${ids.ns}.window.tabGroups.onDidChangeTabs(event => {
             for (const tab of event.closed) {
                 const uri = tab.input?.uri;
-                if (uri?.scheme !== "openai-codex") continue;
+                if (uri?.scheme !== "openai-codex" || uri.authority !== "route" || uri.path !== "/Codex"
+                    || !new URLSearchParams(uri.query).get("codexOpen")) continue;
                 const key = "codex-tabs.route.v2:" + uri.toString();
-                setTimeout(() => {
+                const timer = setTimeout(() => {
+                    timers.delete(timer);
                     const stillOpen = ${ids.ns}.window.tabGroups.all.some(group => group.tabs.some(item => item.input?.uri?.toString() === uri.toString()));
                     if (!stillOpen) this.globalState.update(key, undefined).catch(error => {
                         this.logger.warning("Unable to clear Codex tab route", {safe:{}, sensitive:{error}});
                     });
-                }, 0);
+                }, 1500);
+                timers.add(timer);
             }
         });
         this.subscriptions.push(this.codexTabsCloseWatcher);
+        this.subscriptions.push({dispose:()=>{for(const timer of timers)clearTimeout(timer);timers.clear()}});
     }
     codexTabsNameUpdated(method, params, hostId) {
         if (method !== "thread/name/updated" || typeof params?.threadId !== "string") return;
@@ -732,7 +740,7 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 const found = parse.exec(method);
                 if (!found) return null;
                 const route = found[1];
-                const init = `this.codexTabsWatchClosedTabs();const __tabsKey="codex-tabs.route.v2:"+${doc}.uri.toString();let ${route}=${ids.parserFn}(${doc}.uri);const __saved=await this.globalState.getStored(__tabsKey);if(${route}&&__saved&&typeof __saved.path==="string"){const __restored=${ids.parserFn}(${doc}.uri.with({path:__saved.path.split("?")[0],query:__saved.path.includes("?")?__saved.path.slice(__saved.path.indexOf("?")+1):""}));if(__restored)${route}=__restored;}${panel}.title=${ids.titleFn}(${route}?.routeLabel);`;
+                const init = `this.codexTabsWatchClosedTabs();const __tabsKey="codex-tabs.route.v2:"+${doc}.uri.toString();let ${route}=${ids.parserFn}(${doc}.uri);const __saved=await this.globalState.getStored(__tabsKey);if(__saved&&typeof __saved.path==="string"){const __restored=${ids.parserFn}(${doc}.uri.with({path:__saved.path.split("?")[0],query:__saved.path.includes("?")?__saved.path.slice(__saved.path.indexOf("?")+1):""}));if(__restored)${route}=__restored;}${panel}.title=${ids.titleFn}(${route}?.routeLabel);`;
                 method = replaceLiteral(method, found[0], init);
                 method = replaceLiteral(method, `initialRoute:${route}.path`, `initialRoute:${route}.path,codexTabsKey:__tabsKey,codexTabsThread:${route}.conversationId,codexTabsHost:${route}.hostId??"local",codexTabsTitleSequence:0`);
                 const summary = /let\{summary:([\w$]+)\}=await this\.codexMcpConnection\.getConversationSummary\(([\w$]+)\);/;
@@ -913,6 +921,17 @@ let patchedSignature = null;
 let retryCount = 0;
 let disposed = false;
 let repatchTimer = null;
+let workspaceTabs = null;
+
+function workspaceTabsSeed(context) {
+    if (context.workspaceState.get(WORKSPACE_TABS_KEY) !== undefined || !context.storageUri?.fsPath) return undefined;
+    try {
+        return JSON.parse(nativeFs.readFileSync(path.join(context.storageUri.fsPath, 'codex-tabs-open-before-upgrade.json'), 'utf8'));
+    } catch (error) {
+        if (error.code !== 'ENOENT') console.error('[codex-tabs] cannot read pre-upgrade inventory:', error.message);
+        return undefined;
+    }
+}
 
 function offerReload(message, kind, extraChoice) {
     const show = kind === 'warning'
@@ -1060,6 +1079,18 @@ function maybeRepatch() {
 
 function activate(context) {
     disposed = false;
+    if (context.workspaceState && vscode.window.tabGroups) {
+        workspaceTabs?.dispose();
+        workspaceTabs = createWorkspaceTabs(vscode, context.workspaceState, {
+            initialState: workspaceTabsSeed(context),
+            async beforeRestore() {
+                if (!(await maybeRepatch())) return false;
+                const dir = registeredCodexDir();
+                return !disposed && !reloadRequired(dir, dir && targets.readCodexVersion(dir));
+            },
+        });
+        context.subscriptions.push(workspaceTabs);
+    }
     context.subscriptions.push(
         vscode.commands.registerCommand('codexNewTab.home', openCodexTab),
         vscode.commands.registerCommand('codexNewTab.addToThread', addToThreadKeepExplorer),
@@ -1096,8 +1127,11 @@ function activate(context) {
 
 function deactivate() {
     disposed = true;
+    const pending = workspaceTabs?.dispose();
+    workspaceTabs = null;
     if (repatchTimer) clearTimeout(repatchTimer);
     repatchTimer = null;
+    return pending;
 }
 
 module.exports = { activate, deactivate, planPatches, patchCodex };
