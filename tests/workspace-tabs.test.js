@@ -280,7 +280,7 @@ test('malformed persisted inventory cannot cause foreign editor commands', async
         null,
         { uri: 'https://example.test/Codex?codexOpen=a', viewColumn: 1 },
         { uri: owned('a').toString(), viewColumn: '1' },
-        { uri: owned('b').toString(), viewColumn: 10 },
+        { uri: owned('b').toString(), viewColumn: 1.5 },
     ] };
     const process = processFixture(t, state({ [WORKSPACE_TABS_KEY]: invalid }));
     await process.controller.ready;
@@ -412,4 +412,67 @@ test('a document closed while startup is pending stays closed after the gate ope
     release(true);
     await current.controller.ready;
     assert.deepEqual(current.calls.map(call => call[1].toString()), [missing.toString()]);
+});
+
+test('every restored document keeps its own last conversation at different tab counts', async t => {
+    const code = nativeInstallation(t);
+    for (const count of [1, 2, 10, 32, 128, 256]) {
+        await t.test(String(count) + ' tabs', async t => {
+            const workspace = state(), routes = new Map(), host = nativeProcess(code, routes);
+            const documents = new Map();
+            const groups = Array.from({ length: Math.min(count, 12) }, (_, i) => ({ viewColumn: i + 1, tabs: [] }));
+            for (let i = 0; i < count; i++) {
+                const uri = owned('scale-' + i);
+                const group = groups[i % groups.length];
+                const panel = { webview: {} };
+                group.tabs.push(tab(uri));
+                documents.set(uri.toString(), { uri, panel, group: group.viewColumn, id: 'final-' + i });
+            }
+            const first = processFixture(t, workspace, groups);
+            await first.controller.ready;
+            await Promise.all([...documents.values()].map(async ({ uri, panel, id }) => {
+                await host.resolveCustomEditor({ uri }, panel, {});
+                const navigate = path => host.handleMessage(panel.webview, { type: 'codex-tabs-route-changed', path });
+                // All tabs start at the same conversation. Switch again while
+                // the first per-document write is still in flight.
+                await Promise.all([navigate('/local/shared'), navigate('/local/' + id + '?hostId=local')]);
+            }));
+            await first.controller.dispose();
+
+            // Only persisted JSON travels to the next extension host.
+            const saved = JSON.parse(JSON.stringify(workspace.get(WORKSPACE_TABS_KEY)));
+            const storedRoutes = JSON.parse(JSON.stringify([...routes]));
+            assert.equal(saved.tabs.length, count);
+            for (const nativeRestore of ['none', 'partial', 'all']) {
+                const nextState = state({ [WORKSPACE_TABS_KEY]: structuredClone(saved) });
+                const newHost = nativeProcess(code, new Map(storedRoutes));
+                const layout = groups.map(group => ({ viewColumn: group.viewColumn, tabs: [] }));
+                let present = 0;
+                for (const [i, doc] of [...documents.values()].reverse().entries()) {
+                    if (nativeRestore === 'none' || (nativeRestore === 'partial' && i % 2)) continue;
+                    layout[doc.group - 1].tabs.push(tab(parseUri(doc.uri.toString())));
+                    present++;
+                }
+                const next = processFixture(t, nextState, layout);
+                await next.controller.ready;
+                assert.deepEqual(next.errors, []);
+                assert.equal(next.calls.length, count - present);
+                const loaded = new Set();
+                await Promise.all(layout.flatMap(group => group.tabs.map(async ({ input }) => {
+                    const key = input.uri.toString();
+                    const expected = documents.get(key);
+                    assert.ok(expected && !loaded.has(key), 'unexpected or duplicate tab ' + key);
+                    loaded.add(key);
+                    assert.equal(group.viewColumn, expected.group);
+                    const panel = { webview: {} };
+                    await newHost.resolveCustomEditor({ uri: input.uri }, panel, {});
+                    const entry = newHost.editorPanels.get(panel);
+                    assert.equal(entry.initialRoute, '/local/' + expected.id + '?hostId=local');
+                    assert.equal(entry.codexTabsThread, expected.id);
+                })));
+                assert.equal(loaded.size, count);
+                await next.controller.dispose();
+            }
+        });
+    }
 });
