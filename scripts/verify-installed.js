@@ -32,11 +32,13 @@ function sliceFrom(content, needle, length) {
 const codexDir = targets.findCodexExtDir();
 const assetsDir = codexDir ? path.join(codexDir, 'webview', 'assets') : null;
 const routeFile = assetsDir ? targets.findRouteAssetFile(assetsDir) : null;
+const predicateFile = assetsDir ? targets.findHomePredicateFile(assetsDir, routeFile) : null;
 const routeTableFile = assetsDir ? targets.findRouteTableFile(assetsDir) : null;
 const navigateFile = assetsDir ? targets.findNavigateFile(assetsDir) : null;
 
 const outPath = codexDir ? path.join(codexDir, 'out', 'extension.js') : null;
 const routePath = routeFile ? path.join(assetsDir, routeFile) : null;
+const predicatePath = predicateFile ? path.join(assetsDir, predicateFile) : null;
 const routeTablePath = routeTableFile ? path.join(assetsDir, routeTableFile) : null;
 const navigatePath = navigateFile ? path.join(assetsDir, navigateFile) : null;
 
@@ -44,9 +46,10 @@ const sourceWrapper = readText(SOURCE_WRAPPER);
 const installedWrapper = readText(INSTALLED_WRAPPER);
 const out = readText(outPath);
 const route = readText(routePath);
+const predicate = readText(predicatePath);
 const routeTable = readText(routeTablePath);
 const navigate = readText(navigatePath);
-const historyBlock = sliceFrom(out, 'case"navigate-in-current-editor-tab"', 1800);
+const historyBlock = sliceFrom(out, 'case"navigate-in-current-editor-tab"', 1800).split('case"navigate-in-new-editor-tab"')[0];
 
 const checks = {
     codexDirFound: Boolean(codexDir),
@@ -57,10 +60,13 @@ const checks = {
     routeAssetReadable: Boolean(route),
     routeTableReadable: Boolean(routeTable),
     navigateAssetReadable: Boolean(navigate),
-    routeHomeKind: targets.routeHomeKindApplied(route),
+    predicateReadable: Boolean(predicate),
+    routeHomeKind: targets.routeHomeKindApplied(route, predicate, assetsDir),
     routeReactCopy: Boolean(routeTable && routeTable.includes('path:`/Codex`')),
     historyClickCurrentPanel: Boolean(
         navigate && navigate.includes('navigate-in-current-editor-tab')
+        && (!navigateFile.startsWith('use-navigate-to-local-conversation-')
+            || /\.dispatchMessage\(`navigate-in-current-editor-tab`/.test(navigate))
     ),
     historyUsesCurrentPanel: Boolean(
         historyBlock.includes('sendMessageToPanel') && historyBlock.includes('"navigate-to-route"')
@@ -74,14 +80,14 @@ const checks = {
         && route.includes('MutationObserver')
         // Dispatched on the module alias, never on `this` — see the same check
         // in verify-clean-apply.js.
-        && !route.includes('this.dispatchMessage(`codex-route-local-thread`')
+        && targets.titleRouteDispatchApplied(route, navigate)
     ),
     titleHostBridge: Boolean(out && out.includes('case"codex-route-local-thread-title":')),
     routeLabelParser: Boolean(out && out.includes('routeLabel')),
     titlePreviewFallback: Boolean(out && out.includes('??__rl)')),
     titleIconDedup: targets.titleIconDedupApplied(out),
     logoFetchBlock: Boolean(out && out.includes('/^\\/aip\\/connectors\\/[^/]+\\/logo\\?/.test(')),
-    codexHomeIpcSkip: Boolean(out && out.includes('__codexHomeNoFollower')),
+    codexHomeIpcSkip: Boolean(targets.homeFollowerIsolated(out)),
     hostAppViewIntact: targets.hostAppViewIntact(out),
 };
 
@@ -97,6 +103,7 @@ console.log(JSON.stringify({
         installedWrapper: INSTALLED_WRAPPER,
         out: outPath,
         route: routePath,
+        predicate: predicatePath,
         routeTable: routeTablePath,
         navigate: navigatePath,
     },

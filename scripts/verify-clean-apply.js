@@ -38,12 +38,14 @@ const assetsDir = path.join(codexDir, 'webview', 'assets');
 const codexVersion = targets.readCodexVersion(codexDir);
 
 const routeFile = targets.findRouteAssetFile(assetsDir);
+const predicateFile = targets.findHomePredicateFile(assetsDir, routeFile);
 const routeTableFile = targets.findRouteTableFile(assetsDir);
 const navigateFile = targets.findNavigateFile(assetsDir);
 
 const sources = {
     out: pristineSource(path.join(codexDir, 'out', 'extension.js')),
     route: routeFile ? pristineSource(path.join(assetsDir, routeFile)) : null,
+    predicate: predicateFile ? pristineSource(path.join(assetsDir, predicateFile)) : null,
     routeTable: routeTableFile ? pristineSource(path.join(assetsDir, routeTableFile)) : null,
     navigate: navigateFile ? pristineSource(path.join(assetsDir, navigateFile)) : null,
 };
@@ -66,6 +68,7 @@ fs.copyFileSync(sources.out, tmpOutExt);
 const copied = new Set();
 for (const [file, src] of [
     [routeFile, sources.route],
+    [predicateFile, sources.predicate],
     [routeTableFile, sources.routeTable],
     [navigateFile, sources.navigate],
 ]) {
@@ -123,16 +126,19 @@ try {
 const out = readText(tmpOutExt);
 const pristineOut = readText(sources.out);
 const route = routeFile ? readText(path.join(tmpAssets, routeFile)) : null;
+const predicate = predicateFile ? readText(path.join(tmpAssets, predicateFile)) : null;
 const routeTable = routeTableFile ? readText(path.join(tmpAssets, routeTableFile)) : null;
 const navigate = navigateFile ? readText(path.join(tmpAssets, navigateFile)) : null;
-const historyBlock = sliceFrom(out, 'case"navigate-in-current-editor-tab"', 1800);
+const historyBlock = sliceFrom(out, 'case"navigate-in-current-editor-tab"', 1800).split('case"navigate-in-new-editor-tab"')[0];
 
 const checks = {
     // Marker-free: the patch text alone proves nothing about where it landed.
-    routeHomeKind: targets.routeHomeKindApplied(route),
+    routeHomeKind: targets.routeHomeKindApplied(route, predicate, tmpAssets),
     routeReactCopy: Boolean(routeTable && routeTable.includes('path:`/Codex`')),
     historyClickCurrentPanel: Boolean(
         navigate && navigate.includes('navigate-in-current-editor-tab')
+        && (!navigateFile.startsWith('use-navigate-to-local-conversation-')
+            || /\.dispatchMessage\(`navigate-in-current-editor-tab`/.test(navigate))
     ),
     historyUsesCurrentPanel: Boolean(
         historyBlock.includes('sendMessageToPanel') && historyBlock.includes('"navigate-to-route"')
@@ -144,11 +150,7 @@ const checks = {
     // Presence of the message name proves nothing about the object it is
     // dispatched on: `this.dispatchMessage` at the route site throws into the
     // bridge's own catch and the titles silently stop updating.
-    titleRouteDispatch: Boolean(
-        route
-        && /[\w$]+\.dispatchMessage\(`codex-route-local-thread`/.test(route)
-        && !route.includes('this.dispatchMessage(`codex-route-local-thread`')
-    ),
+    titleRouteDispatch: targets.titleRouteDispatchApplied(route, navigate),
     titleHostBridge: Boolean(out && out.includes('case"codex-route-local-thread-title":')),
     routeLabelParser: Boolean(out && out.includes('routeLabel')),
     // The async preview refresh must keep the route label when no preview
@@ -158,7 +160,7 @@ const checks = {
     // escaping bug, so assert the stock shape is gone from the result.
     titleIconDedup: targets.titleIconDedupApplied(out),
     logoFetchBlock: Boolean(out && out.includes('/^\\/aip\\/connectors\\/[^/]+\\/logo\\?/.test(')),
-    codexHomeIpcSkip: Boolean(out && out.includes('__codexHomeNoFollower')),
+    codexHomeIpcSkip: Boolean(targets.homeFollowerIsolated(out)),
     // panel-codex-home-ipc-skip must carry the follower's options object over
     // verbatim. Rebuilding it from captures drops whatever Codex added since —
     // 26.903 added shouldForwardThreadReadState — and the marker check above is
@@ -186,6 +188,7 @@ function syntaxOk(file) {
 checks.syntaxValid = [
     tmpOutExt,
     routeFile && path.join(tmpAssets, routeFile),
+    predicateFile && path.join(tmpAssets, predicateFile),
     routeTableFile && path.join(tmpAssets, routeTableFile),
     navigateFile && path.join(tmpAssets, navigateFile),
 ].filter(Boolean).every(syntaxOk);
