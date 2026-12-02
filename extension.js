@@ -21,32 +21,6 @@ const PATCH_MARKER = 'path:`/Codex`';
 const REPATCH_DEBOUNCE_MS = 3000;
 const INSTALL_SETTLE_MS = 1500;
 
-// Defined lazily at the local-thread route site, where the webview message
-// dispatcher (__DISPATCH__) is guaranteed to be in scope — the bundle wraps
-// modules in lazy initializers, so a file-level insert would land in the wrong
-// closure.
-function observeThreadTitle(id, dispatch) {
-    const key = '__codexNewTabTitleObserver';
-    if (globalThis[key]?.id === id) return;
-    globalThis[key]?.observer.disconnect();
-    let lastTitle;
-    function report() {
-        if (globalThis[key]?.id !== id) return;
-        const title = document.title.trim();
-        if (title && title !== lastTitle) {
-            lastTitle = title;
-            dispatch(title);
-        }
-    }
-    const observer = new MutationObserver(report);
-    globalThis[key] = { id, observer };
-    observer.observe(document.head, { subtree: true, childList: true, characterData: true });
-    lastTitle = document.title.trim();
-}
-
-const ROUTE_TITLE_DOM_BRIDGE =
-    `globalThis.__codexNewTabTitleBridge=(id)=>{`
-    + `(${observeThreadTitle})(id,title=>__DISPATCH__.dispatchMessage(\`codex-route-local-thread-title\`,{conversationId:id,title}))};`;
 
 // Codex renames both parameters of its dispatch method between builds. Bind
 // the actual parameters before introducing locals in the injected case.
@@ -74,45 +48,84 @@ function historyCase(content, ids) {
         const route = __tabsEvent.path;
         const panel = this.findPanelByWebview(__tabsView);
         if (panel) {
-            this.editorPanels.get(panel).initialRoute = route;
+            const parsed = ${ids.parserFn}(${ids.uriFn}(route));
+            void this.codexTabsSetRoute(panel, route, parsed?.conversationId ?? null, "local");
             this.sendMessageToPanel(panel, {type:"navigate-to-route", path:route, state:__tabsEvent.state});
         } else {
-            await this.createEditorPanel({initialRoute:route, title:${ids.titleDefault}, preserveFocus:false});
+            await ${ids.ns}.commands.executeCommand("vscode.open", ${ids.uriFn}(route));
         }`);
 }
 
-function titleCases(content, ids) {
-    const refresh = `
-        const id = __tabsEvent.conversationId;
-        const sequence = entry.codexTabsTitleSequence = (entry.codexTabsTitleSequence ?? 0) + 1;
-        let label;
+function titleCases(content) {
+    return hostMessageCase(content, 'codex-route-local-thread', `
+        const panel = this.findPanelByWebview(__tabsView);
+        if (panel) await this.codexTabsSetRoute(panel, __tabsEvent.path, __tabsEvent.conversationId, __tabsEvent.hostId);
+    `);
+}
+
+// Embedded in the native provider: each custom document keeps its own route.
+function codexTabsMethods(ids) {
+    return `
+    async codexTabsSetRoute(panel, route, id, hostId = "local") {
+        const entry = this.editorPanels.get(panel);
+        if (!entry || typeof route !== "string" || !route.startsWith("/")) return;
+        if (entry.initialRoute === route && entry.codexTabsThread === id && entry.codexTabsHost === hostId) return;
+        entry.initialRoute = route;
+        entry.codexTabsThread = id;
+        entry.codexTabsHost = hostId;
+        entry.codexTabsTitleSequence = (entry.codexTabsTitleSequence ?? 0) + 1;
+        panel.title = ${ids.titleDefault};
+        if (entry.codexTabsKey) try {
+            await this.globalState.update(entry.codexTabsKey, {path:route, conversationId:id, hostId});
+        } catch (error) {
+            this.logger.warning("Unable to save Codex tab route", {safe:{}, sensitive:{error}});
+        }
+        if (this.isPanelAlive(panel) && entry.initialRoute === route)
+            await this.codexTabsRefreshTitle(panel, entry, id, hostId);
+    }
+    async codexTabsRefreshTitle(panel, entry, id, hostId) {
+        if (!id || hostId !== "local") return;
+        const sequence = entry.codexTabsTitleSequence;
         try {
-            const result = await this.codexMcpConnection?.request?.("thread/read", {threadId:id, includeTurns:false});
-            label = result?.result?.thread?.name;
-        } catch {}
-        if (!label) try {
-            label = (await this.previewLoader.fetchConversationPreviews()).get(id);
-        } catch {}
-        if (!label) try {
-            const provider = this.conversationSummaryProvider ?? this.codexMcpConnection;
-            label = (await provider.getConversationSummary(id)).summary?.preview;
-        } catch {}
-        if (label && this.isPanelAlive(panel) && entry.codexTabsThread === id && entry.codexTabsTitleSequence === sequence)
-            panel.title = ${ids.titleFn}(label);`;
-    const lookup = `const panel = this.findPanelByWebview(__tabsView); const entry = this.editorPanels.get(panel);`;
-    const route = hostMessageCase(content, 'codex-route-local-thread', lookup + `
-        if (entry && typeof __tabsEvent.conversationId === "string") {
-            entry.codexTabsThread = __tabsEvent.conversationId;
-            panel.title = ${ids.titleDefault};
-            ${refresh}
-        }`);
-    // The DOM may still show the previous conversation, or a sidebar list.
-    // Treat a changed heading only as a signal to re-read this thread's name.
-    const title = hostMessageCase(content, 'codex-route-local-thread-title', lookup + `
-        if (entry && entry.codexTabsThread === __tabsEvent.conversationId) {
-            ${refresh}
-        }`);
-    return route && title ? route + title : null;
+            const response = await this.codexMcpConnection.request("thread/read", {threadId:id, includeTurns:false});
+            if (response.error) throw response.error;
+            const thread = response?.result?.thread;
+            const label = thread?.name?.trim() || thread?.preview;
+            if (label && this.isPanelAlive(panel) && this.editorPanels.get(panel) === entry
+                && entry.codexTabsThread === id && entry.codexTabsHost === hostId && entry.codexTabsTitleSequence === sequence)
+                panel.title = ${ids.titleFn}(label);
+        } catch (error) {
+            this.logger.warning("Unable to read Codex tab title", {safe:{}, sensitive:{error}});
+        }
+    }
+    codexTabsWatchClosedTabs() {
+        if (this.codexTabsCloseWatcher) return;
+        this.codexTabsCloseWatcher = ${ids.ns}.window.tabGroups.onDidChangeTabs(event => {
+            for (const tab of event.closed) {
+                const uri = tab.input?.uri;
+                if (uri?.scheme !== "openai-codex") continue;
+                const key = "codex-tabs.route.v2:" + uri.toString();
+                setTimeout(() => {
+                    const stillOpen = ${ids.ns}.window.tabGroups.all.some(group => group.tabs.some(item => item.input?.uri?.toString() === uri.toString()));
+                    if (!stillOpen) this.globalState.update(key, undefined).catch(error => {
+                        this.logger.warning("Unable to clear Codex tab route", {safe:{}, sensitive:{error}});
+                    });
+                }, 0);
+            }
+        });
+        this.subscriptions.push(this.codexTabsCloseWatcher);
+    }
+    codexTabsNameUpdated(method, params, hostId) {
+        if (method !== "thread/name/updated" || typeof params?.threadId !== "string") return;
+        const label = params.threadName?.trim();
+        if (!label) return;
+        for (const [panel, entry] of this.editorPanels) {
+            if (entry.codexTabsThread !== params.threadId || entry.codexTabsHost !== hostId || !this.isPanelAlive(panel)) continue;
+            entry.codexTabsTitleSequence = (entry.codexTabsTitleSequence ?? 0) + 1;
+            panel.title = ${ids.titleFn}(label);
+        }
+    }
+    `;
 }
 
 // String.replace treats `$` sequences in the replacement as patterns; minified
@@ -143,6 +156,13 @@ function discoverHost(content) {
         ns:           m(`(${ID})\\.window\\.createWebviewPanel`),
         titleFn:      m(`function (${ID})\\([^)]*\\)\\{return [^}]*\\.substring\\(0,`),
         titleDefault: m(`title\\?\\?(${ID}),\\{viewColumn:`),
+        // The route uri builder. `[^{}]*` tolerates statements before the
+        // return — Codex 26.803 splits the query string off the path first —
+        // and the `.with({scheme:` tail is what separates it from the several
+        // unrelated `*.Uri.file` path helpers in the same bundle.
+        uriFn: schemeConst
+            ? m(`function (${ID})\\([^)]*\\)\\{[^{}]*return ${ID}\\.Uri\\.file\\([^)]*\\)\\.with\\(\\{scheme:${escapeRegExp(schemeConst)}`)
+            : null,
         parserFn:     m(`function (${ID})\\([^)]*\\)\\{let\\{scheme:[^,]+,authority:[^,]+,path:`),
         schemeConst,
         authConst:    m(`(${ID})="route"`),
@@ -211,18 +231,13 @@ async function openCodexTab(viewColumn) {
         }
     }
 
-    try {
-        await vscode.commands.executeCommand('chatgpt.newCodexPanel');
-    } catch (_) {
-        const activeColumn = viewColumn
-            || (vscode.window.activeTextEditor && vscode.window.activeTextEditor.viewColumn);
-        const uri = makeCodexNewTabUri();
-        await vscode.commands.executeCommand('vscode.openWith', uri, CODEX_CUSTOM_EDITOR, {
-            viewColumn: activeColumn || vscode.ViewColumn.Active,
-            preserveFocus: false,
-            preview: false,
-        });
-    }
+    const activeColumn = typeof viewColumn === 'number' ? viewColumn
+        : vscode.window.activeTextEditor?.viewColumn;
+    await vscode.commands.executeCommand('vscode.openWith', makeCodexNewTabUri(), CODEX_CUSTOM_EDITOR, {
+        viewColumn: activeColumn || vscode.ViewColumn.Active,
+        preserveFocus: false,
+        preview: false,
+    });
 }
 
 async function addToThreadKeepExplorer() {
@@ -585,15 +600,6 @@ function patchPanelLifecycle(extensionPath, ids, report) {
             },
         },
         {
-            id: 'panel-new-chat-route',
-            file: extensionPath,
-            marker: 'initialRoute:"/Codex"',
-            transform(content) {
-                const replacement = `async createNewPanel(){let e=${ids.ns}.window.activeTextEditor?.viewColumn??${ids.ns}.ViewColumn.Active;await this.createEditorPanel({title:${ids.titleDefault},initialRoute:"/Codex",viewColumn:e,preserveFocus:!1})}`;
-                return replaceBetween(content, 'async createNewPanel(){', 'deliverMcpResponseToOrigin(', replacement);
-            },
-        },
-        {
             id: 'panel-create-editor-icon',
             file: extensionPath,
             required: false,
@@ -667,136 +673,92 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
     const navigateFile = targets.findNavigateFile(assetsDir);
     const navigate = navigateFile ? fs.readFileSync(path.join(assetsDir, navigateFile), 'utf8') : null;
     const bus = targets.messageBusImport(navigate);
-
     return applyPatchGroup([
         {
-            // Injected at the local-thread route site: tells the host which
-            // conversation the panel now shows, and installs a DOM observer
-            // that reports the rendered thread title. Both the dispatcher alias
-            // and the bridge live at that site, so no import injection and no
-            // assumptions about the module wrapper shape.
-            id: 'route-title-bridge',
-            file: routePath,
-            required: false,
-            verify: (content) => targets.titleRouteDispatchApplied(content, navigate) && content.includes(observeThreadTitle.toString()),
-            transform(content) {
-                if (!bus && navigate && navigate.includes('./message-bus-')) return null;
-                const dispatch = bus ? '__codexTabsBus' : discoverDispatcher(content);
-                if (!dispatch || (bus && /\b__codexTabsBus(?:Init)?\b/.test(content))) return null;
-                const bridge = ROUTE_TITLE_DOM_BRIDGE.replaceAll('__DISPATCH__', () => dispatch);
-                if (!bus && targets.titleRouteDispatchApplied(content, navigate)) {
-                    const start = content.indexOf('globalThis.__codexNewTabTitleBridge||');
-                    const end = content.indexOf('globalThis.__codexNewTabRouteConversationId!==__cv', start);
-                    if (start < 0 || end < start || end - start > 2000) return null;
-                    return content.slice(0, start) + bridge + content.slice(end);
-                }
-                const matches = [...content.matchAll(/\{conversationId:([\w$]+)\(([\w$]+)\),[^{}]*routeKind:`local-thread`[^{}]*\}/g)];
-                if (matches.length !== 1) return null;
-                const m = matches[0];
-                const [, convFn, rawId] = m;
-                const expression = `conversationId:(()=>{let __cv=${convFn}(${rawId});try{${bus ? '__codexTabsBusInit();' : ''}${bridge}` +
-                    `globalThis.__codexNewTabRouteConversationId!==__cv&&(globalThis.__codexNewTabRouteConversationId=__cv,` +
-                    `${dispatch}.dispatchMessage(\`codex-route-local-thread\`,{conversationId:__cv})),` +
-                    `globalThis.__codexNewTabTitleBridge(__cv)}catch{}return __cv})()`;
-                const at = m.index + 1;
-                const old = `conversationId:${convFn}(${rawId})`;
-                const patched = content.slice(0, at) + expression + content.slice(at + old.length);
-                return bus ? `import{n as __codexTabsBusInit,r as __codexTabsBus}from${JSON.stringify(bus)};` + patched : patched;
-            },
-        },
-        {
-            id: 'host-title-route-label-parser',
-            file: extensionPath,
-            required: false,
-            marker: 'routeLabel',
+            id: 'host-title-route-label-parser', file: extensionPath,
+            marker: 'routeLabel:__tabsLabel',
             transform(content) {
                 const span = findFunctionSpan(content, ids.parserFn);
                 if (!span) return null;
-                const [startIdx, endIdx] = span;
-                const original = content.slice(startIdx, endIdx);
-                // The parser has no nested closures; a `function` inside the
-                // span means the scan ran past its target, and replacing it
-                // would delete live code.
-                if (original.indexOf('function ', 1) !== -1) return null;
-
-                const paramMatch = original.match(/^function [\w$]+\(([\w$]+)\)/);
-                if (!paramMatch) return null;
-                const [, p] = paramMatch;
-                const boundNames = new Set([p, ids.schemeConst, ids.authConst]);
-                const suffixes = ['Scheme', 'Authority', 'Path', 'Segments', 'Id', 'Label'];
-                let prefix = '__codexTabsRoute';
-                while (suffixes.some((suffix) => boundNames.has(prefix + suffix))) prefix += '_';
-                const [scheme, authority, routePath, segments, id, label] = suffixes.map((suffix) => prefix + suffix);
-
-                // Keep Codex's path and query while adding the decoded title.
-                const replacement = `function ${ids.parserFn}(${p}){let{scheme:${scheme},authority:${authority},path:${routePath}}=${p};`
-                    + `if(${scheme}!==${ids.schemeConst}||${authority}!==${ids.authConst})return null;`
-                    + `let ${segments}=(${routePath}.startsWith("/")?${routePath}.slice(1):${routePath}).split("/"),${id}=null,${label}=null;`
-                    + `if(${segments}.length>=2&&(${segments}[0]==="local"||${segments}[0]==="remote"))${id}=${segments}[1];`
-                    + `if(${segments}.length>=3)try{${label}=decodeURIComponent(${segments}.slice(2).join("/"))}catch{}`
-                    + `return{path:${routePath}+(${p}.query===""?"":"?"+${p}.query),conversationId:${id},routeLabel:${label}}}`;
-                return content.substring(0, startIdx) + replacement + content.substring(endIdx);
+                const original = content.slice(...span);
+                const param = /^function [\w$]+\(([\w$]+)\)/.exec(original)?.[1];
+                const at = original.indexOf('return{path:');
+                if (!param || at < 0) return null;
+                const label = `let __tabsLabel=null;const __tabsSegments=${param}.path.split("/");if(__tabsSegments[1]==="local"&&__tabsSegments.length>3)try{__tabsLabel=decodeURIComponent(__tabsSegments.slice(3).join("/"))}catch{};`;
+                const result = original.slice(0, at) + label + original.slice(at).replace('return{path:', 'return{routeLabel:__tabsLabel,path:');
+                return content.slice(0, span[0]) + result + content.slice(span[1]);
             },
         },
         {
-            id: 'host-title-route-label-init',
-            file: extensionPath,
-            required: false,
-            marker: 'routeLabel:__rl',
+            id: 'route-title-bridge', file: routePath,
+            marker: '__codexTabsRouteBridgeV2',
             transform(content) {
-                const re = /let\{conversationId:([\w$]+)\}=([\w$]+)(,|;)/;
-                const resolveIdx = content.indexOf('async resolveCustomEditor(');
-                if (resolveIdx === -1) return null;
-                const searchSlice = content.slice(resolveIdx, resolveIdx + 2000);
-                const m = re.exec(searchSlice);
-                if (!m) return null;
-                const [full, convId, routeObj, separator] = m;
-                const replacement = `let{conversationId:${convId},routeLabel:__rl}=${routeObj}${separator}`;
-                const absIdx = resolveIdx + m.index;
-                return content.substring(0, absIdx) + replacement + content.substring(absIdx + full.length);
+                const dispatch = bus ? '__codexTabsBus' : discoverDispatcher(content);
+                if (!dispatch) return null;
+                const matches = [...content.matchAll(/\{conversationId:([\w$]+)\(([\w$]+)\),hostId:([\w$]+),pathname:([\w$]+),projectContext:[\w$]+,routeKind:`local-thread`,routeTemplate:[\w$]+,search:([\w$]+)\}/g)];
+                if (matches.length !== 1) return null;
+                const [, fn, raw, host, pathname, search] = matches[0];
+                const expression = `conversationId:(()=>{const __id=${fn}(${raw}),__path=${pathname}+${search},__key=JSON.stringify([__id,${host},__path]);${bus ? '__codexTabsBusInit();' : ''}if(globalThis.__codexTabsRouteBridgeV2!==__key){globalThis.__codexTabsRouteBridgeV2=__key;${dispatch}.dispatchMessage(\`codex-route-local-thread\`,{conversationId:__id,path:__path,hostId:${host}})}return __id})()`;
+                const at = matches[0].index + 1;
+                const result = content.slice(0, at) + expression + content.slice(at + `conversationId:${fn}(${raw})`.length);
+                return bus ? `import{n as __codexTabsBusInit,r as __codexTabsBus}from${JSON.stringify(bus)};` + result : result;
             },
         },
         {
-            id: 'host-title-route-label-preview-fallback',
-            file: extensionPath,
-            required: false,
-            marker: '??__rl)',
+            id: 'host-tab-route-methods', file: extensionPath,
+            marker: 'async codexTabsSetRoute(',
             transform(content) {
+                return replaceLiteral(content, 'async resolveCustomEditor(', codexTabsMethods(ids) + 'async resolveCustomEditor(');
+            },
+        },
+        {
+            id: 'host-custom-document-restore', file: extensionPath,
+            marker: 'codexTabsKey:__tabsKey',
+            transform(content) {
+                const params = parseParams(content, 'async resolveCustomEditor');
+                if (!params) return null;
+                const [doc, panel] = params;
                 const start = content.indexOf('async resolveCustomEditor(');
-                if (start < 0) return null;
                 const end = findBraceSpanEnd(content, content.indexOf('{', start));
-                const method = content.slice(start, end + 1);
-                if (!method.includes('routeLabel:__rl')) return null;
-                const assign = new RegExp(String.raw`(\.title=${escapeRegExp(ids.titleFn)}\()([\w$]+(?:\.get\([\w$]+\))?)\)`, 'g');
-                const patched = method.replace(assign, (_, head, value) => head + value + '??__rl)');
-                return content.slice(0, start) + patched + content.slice(end + 1);
+                let method = content.slice(start, end + 1);
+                const parse = new RegExp(`let ([\\w$]+)=${escapeRegExp(ids.parserFn)}\\(${escapeRegExp(doc)}\\.uri\\);`);
+                const found = parse.exec(method);
+                if (!found) return null;
+                const route = found[1];
+                const init = `this.codexTabsWatchClosedTabs();const __tabsKey="codex-tabs.route.v2:"+${doc}.uri.toString();let ${route}=${ids.parserFn}(${doc}.uri);const __saved=await this.globalState.getStored(__tabsKey);if(${route}&&__saved&&typeof __saved.path==="string"){const __restored=${ids.parserFn}(${doc}.uri.with({path:__saved.path.split("?")[0],query:__saved.path.includes("?")?__saved.path.slice(__saved.path.indexOf("?")+1):""}));if(__restored)${route}=__restored;}${panel}.title=${ids.titleFn}(${route}?.routeLabel);`;
+                method = replaceLiteral(method, found[0], init);
+                method = replaceLiteral(method, `initialRoute:${route}.path`, `initialRoute:${route}.path,codexTabsKey:__tabsKey,codexTabsThread:${route}.conversationId,codexTabsHost:__saved?.hostId??"local",codexTabsTitleSequence:0`);
+                const summary = /let\{summary:([\w$]+)\}=await this\.codexMcpConnection\.getConversationSummary\(([\w$]+)\);/;
+                const summaryMatch = summary.exec(method);
+                if (!summaryMatch) return null;
+                method = replaceLiteral(method, summaryMatch[0], `const __tabsResponse=await this.codexMcpConnection.request("thread/read",{threadId:${summaryMatch[2]},includeTurns:false});if(__tabsResponse.error)throw __tabsResponse.error;const __tabsThread=__tabsResponse.result?.thread;let ${summaryMatch[1]}={preview:__tabsThread?.name?.trim()||__tabsThread?.preview,modelProvider:__tabsThread?.modelProvider};`);
+                const titleAssign = new RegExp(`${escapeRegExp(panel)}\\.title=${escapeRegExp(ids.titleFn)}\\(([\\w$]+)\\)`);
+                method = method.replace(titleAssign, (_, value) => `this.editorPanels.get(${panel})?.codexTabsTitleSequence===0&&(${panel}.title=${ids.titleFn}(${value}??${route}.routeLabel))`);
+                const dispose = /([\w$]+)!=null&&this.registerOnDidDisposeForWebviewPanel\(([\w$]+),\1\)/.exec(method);
+                if (!dispose) return null;
+                method = replaceLiteral(method, dispose[0], `this.registerOnDidDisposeForWebviewPanel(${dispose[2]},${dispose[1]})`);
+                const tail = method.indexOf('&&(async()=>');
+                if (tail < 0 || !method.includes('this.previewLoader.fetchConversationPreviews()')) return null;
+                const tailStart = method.lastIndexOf(',', tail);
+                method = method.slice(0, tailStart) + '}';
+                return content.slice(0, start) + method + content.slice(end + 1);
             },
         },
         {
-            id: 'host-title-message-handlers',
-            file: extensionPath,
-            required: false,
-            marker: 'case"codex-route-local-thread-title":',
-            // Inserted before an existing case instead of replacing a span of
-            // cases: Codex reshuffles the message switch on every release, and
-            // a replace would silently drop whatever it renamed in between.
+            id: 'host-title-message-handlers', file: extensionPath,
+            marker: 'case"codex-route-local-thread":',
             transform(content) {
-                const anchor = 'case"inbox-item-set-read-state":';
-                const idx = content.indexOf(anchor);
-                if (idx === -1) return null;
-                const handlers = titleCases(content, ids);
-                if (!handlers) return null;
-                const previous = caseSpan(content, 'codex-route-local-thread');
-                if (previous) {
-                    const title = caseSpan(content, 'codex-route-local-thread-title');
-                    if (!title || previous[1] !== title[0]) return null;
-                    return content.slice(0, previous[0]) + handlers + content.slice(title[1]);
-                }
-                return content.slice(0, idx) + handlers + content.slice(idx);
+                const handler = titleCases(content);
+                return handler ? replaceLiteral(content, 'case"navigate-in-new-editor-tab":', handler + 'case"navigate-in-new-editor-tab":') : null;
             },
-            verify(content) {
-                const handlers = titleCases(content, ids);
-                return Boolean(handlers && content.includes(handlers));
+        },
+        {
+            id: 'host-title-name-notification', file: extensionPath,
+            marker: 'this.codexTabsNameUpdated(',
+            transform(content) {
+                const re = /onRawNotification:([\w$]+)=>\{let\{method:([\w$]+),params:([\w$]+)\}=\1;/;
+                const match = re.exec(content);
+                return match ? replaceLiteral(content, match[0], match[0] + `this.codexTabsNameUpdated(${match[2]},${match[3]},"local");`) : null;
             },
         },
     ], report);
