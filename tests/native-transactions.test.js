@@ -952,3 +952,20 @@ test('asset inventory observes an in-place edit even when size and mtime are res
     assert.equal(fs.statSync(file).ino, initial.ino);
     assert.notDeepEqual(after, before);
 });
+
+test('fast verification rejects a manifest replaced after its first read', t => {
+    const f = installation(t);
+    h.load().api.patchCodex(f.dir);
+    const state = engine.readState(f.dir);
+    const manifest = path.join(f.dir, '.codex-tabs/manifest.json');
+    const read = fs.readFileSync;
+    let manifestReads = 0;
+    t.mock.method(fs, 'readFileSync', (file, ...args) => {
+        if (file === manifest && ++manifestReads === 2) {
+            fs.writeFileSync(manifest, JSON.stringify({ ...state, complete: false }));
+        }
+        return read(file, ...args);
+    });
+    assert.equal(engine.fastReport(f.dir, state.codexVersion, state.implementation), null);
+    assert.equal(manifestReads, 2);
+});

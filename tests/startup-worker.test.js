@@ -77,7 +77,14 @@ function mockWorkerType() {
 test('runtime patching uses one real worker and keeps the host responsive under asset load', { timeout: 15000 }, async t => {
     const dir = installation(t), assets = path.join(dir, 'webview/assets');
     for (let i = 0; i < 80; i++) fs.writeFileSync(path.join(assets, `unrelated-${i}.js`), '/*' + 'x'.repeat(65536) + '*/');
-    const loaded = harness(t, dir);
+    let online = false;
+    class ObservedWorker extends Worker {
+        constructor(...args) {
+            super(...args);
+            this.once('online', () => { online = true; });
+        }
+    }
+    const loaded = harness(t, dir, ObservedWorker);
     const readdir = fs.readdirSync, readFile = fs.readFileSync;
     t.mock.method(fs, 'readdirSync', (file, ...args) => {
         assert.notEqual(file, assets, 'the host must never scan assets during background verification or cache hits');
@@ -87,7 +94,7 @@ test('runtime patching uses one real worker and keeps the host responsive under 
         assert.ok(typeof file !== 'string' || !file.startsWith(assets + path.sep), 'asset content belongs in the worker');
         return readFile(file, ...args);
     });
-    let heartbeats = 0, online = false;
+    let heartbeats = 0;
     const beat = setInterval(() => { if (online) heartbeats++; }, 1);
     t.after(() => clearInterval(beat));
     const first = loaded.api.helpers.maybeRepatch();
@@ -99,7 +106,6 @@ test('runtime patching uses one real worker and keeps the host responsive under 
     const worker = loaded.workers[0];
     assert.ok(worker instanceof Worker);
     assert.ok(worker.threadId > 0);
-    worker.on('online', () => { online = true; });
     assert.equal(await first, true, 'the original hotkey must wait for revalidation after its own state changes');
     assert.deepEqual(loaded.errors, []);
     assert.ok(heartbeats > 0, 'the host event loop must run while the worker is verifying assets');
