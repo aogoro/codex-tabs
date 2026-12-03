@@ -319,11 +319,24 @@ function codexTabsMethods(ids) {
         if (this.isPanelAlive(panel) && entry.initialRoute === route && entry.codexTabsTitleSequence === sequence)
             await this.codexTabsRefreshTitle(panel, entry, id, hostId);
     }
+    codexTabsReadLocalSummary(id) {
+        const connection = this.codexMcpConnection;
+        const connections = this.codexTabsSummaryReads ??= new WeakMap();
+        let reads = connections.get(connection);
+        if (!reads) connections.set(connection, reads = new Map());
+        if (reads.has(id)) return reads.get(id);
+        const request = Promise.resolve(connection.request("thread/read", {threadId:id, includeTurns:false}))
+            .finally(()=>{
+                if (reads.get(id) === request) reads.delete(id);
+            });
+        reads.set(id, request);
+        return request;
+    }
     async codexTabsRefreshTitle(panel, entry, id, hostId) {
         if (!id || hostId !== "local") return;
         const sequence = entry.codexTabsTitleSequence;
         try {
-            const response = await this.codexMcpConnection.request("thread/read", {threadId:id, includeTurns:false});
+            const response = await this.codexTabsReadLocalSummary(id);
             if (response.error) throw response.error;
             const thread = response?.result?.thread;
             const label = thread?.name?.trim() || entry.codexTabsLabel || this.codexTabsPreview(thread?.preview);
@@ -395,6 +408,7 @@ function codexTabsMethods(ids) {
     }
     codexTabsNameUpdated(method, params, hostId) {
         if (method !== "thread/name/updated" || typeof params?.threadId !== "string") return;
+        if (hostId === "local") this.codexTabsSummaryReads?.get(this.codexMcpConnection)?.delete(params.threadId);
         const label = params.threadName?.trim();
         if (!label) return;
         for (const [panel, entry] of this.editorPanels) {
@@ -1160,7 +1174,7 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 const summaryMatch = summary.exec(method);
                 if (!summaryMatch) return null;
                 method = replaceLiteral(method, `if(${summaryMatch[2]}!=null)try{`, `if(${summaryMatch[2]}!=null&&(${route}.hostId??"local")==="local")try{`);
-                method = replaceLiteral(method, summaryMatch[0], `const __tabsResponse=await this.codexMcpConnection.request("thread/read",{threadId:${summaryMatch[2]},includeTurns:false});if(__tabsResponse.error)throw __tabsResponse.error;const __tabsThread=__tabsResponse.result?.thread;let ${summaryMatch[1]}={preview:__tabsThread?.name?.trim()||__saved?.title||this.codexTabsPreview(__tabsThread?.preview),modelProvider:__tabsThread?.modelProvider};`);
+                method = replaceLiteral(method, summaryMatch[0], `const __tabsResponse=await this.codexTabsReadLocalSummary(${summaryMatch[2]});if(__tabsResponse.error)throw __tabsResponse.error;const __tabsThread=__tabsResponse.result?.thread;let ${summaryMatch[1]}={preview:__tabsThread?.name?.trim()||__saved?.title||this.codexTabsPreview(__tabsThread?.preview),modelProvider:__tabsThread?.modelProvider};`);
                 const titleAssign = new RegExp(`${escapeRegExp(panel)}\\.title=${escapeRegExp(ids.titleFn)}\\(([\\w$]+)\\)`);
                 const titleValue = titleAssign.exec(method)?.[1];
                 method = method.replace(titleAssign, (_, value) => `this.editorPanels.get(${panel})?.codexTabsTitleSequence===0&&this.codexTabsPresent(${panel},${route}.path,${route}.conversationId,${value}??__saved?.title??${route}.routeLabel)`);

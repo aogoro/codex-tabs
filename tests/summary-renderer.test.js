@@ -141,3 +141,48 @@ test('ordinary native conversation panels retain summary-before-renderer initial
     assert.deepEqual(f.lifecycle, ['dispose-handler', 'renderer']);
     assert.deepEqual(f.metadata, [{ panel: f.panel, label: 'Summary title' }]);
 });
+
+test('five restored panels share one pending local metadata read with route title refresh', async t => {
+    const f = fixture(t);
+    const panels = Array.from({ length: 5 }, () => ({ webview: {} }));
+    await Promise.all(panels.map((panel, i) => {
+        const document = { uri: h.uri('/Codex', 'codexOpen=restore-' + i) };
+        f.store.set('codex-tabs.route.v2:' + document.uri.toString(), { path: '/local/first' });
+        return f.host.resolveCustomEditor(document, panel, {});
+    }));
+    const title = f.host.codexTabsRefreshTitle(panels[0], f.host.editorPanels.get(panels[0]), 'first', 'local');
+    assert.deepEqual(f.requests, [['thread/read', { threadId: 'first', includeTurns: false }]]);
+    panels[1].dispose();
+    await f.settle();
+    await title;
+    for (const panel of panels.filter(p => p !== panels[1])) assert.equal(panel.title, 'Summary title');
+    await f.host.codexTabsReadLocalSummary('first');
+    assert.equal(f.requests.length, 2);
+});
+
+test('metadata reads isolate threads and connections and retry after rejection or rename', async t => {
+    const { host } = fixture(t);
+    const calls = [];
+    const request = () => {
+        const pending = deferred();
+        calls.push(pending);
+        return pending.promise;
+    };
+    host.codexMcpConnection.request = request;
+    const a = host.codexTabsReadLocalSummary('first'), b = host.codexTabsReadLocalSummary('second');
+    assert.notEqual(a, b);
+    host.codexTabsNameUpdated('thread/name/updated', { threadId: 'first', threadName: 'Renamed' }, 'local');
+    const renamed = host.codexTabsReadLocalSummary('first');
+    calls[0].resolve({});
+    await a;
+    assert.equal(host.codexTabsReadLocalSummary('first'), renamed);
+    calls[1].reject(new Error('offline'));
+    await assert.rejects(b, /offline/);
+    const retry = host.codexTabsReadLocalSummary('second');
+    host.codexMcpConnection = { request };
+    const reconnected = host.codexTabsReadLocalSummary('second');
+    assert.notEqual(reconnected, retry);
+    assert.equal(calls.length, 5);
+    for (const call of calls.slice(2)) call.resolve({});
+    await Promise.all([renamed, retry, reconnected]);
+});
