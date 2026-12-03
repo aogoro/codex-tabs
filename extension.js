@@ -7,6 +7,7 @@ catch (error) {
 const nativeFs = require('fs');
 let fs = nativeFs;
 const patchEngine = require('./lib/patch-engine');
+const loadedPatchFingerprint = patchEngine.assertFresh();
 const path = require('path');
 const { wrap } = require('node:module');
 const { Script } = require('node:vm');
@@ -1217,12 +1218,13 @@ function planPatches(codexDir = registeredCodexDir()) {
     if (!codexDir) throw new Error('Registered OpenAI Codex extension not found');
     codexDir = path.resolve(codexDir);
     if (nativeFs.existsSync(patchEngine.safePath(codexDir, '.codex-tabs/journal.json'))) throw new Error('Pending transaction requires recovery before dry-run');
-    const fingerprint = patchEngine.implementationFingerprint();
+    const fingerprint = patchEngine.assertFresh(loadedPatchFingerprint);
     const memory = patchEngine.snapshot();
     const codexVersion = targets.withSnapshot(memory.io, () => targets.readCodexVersion(codexDir));
     if (!codexVersion) throw new Error('Invalid Codex package manifest');
     const cached = patchEngine.fastReport(codexDir, codexVersion, fingerprint);
     if (cached) return cached;
+    const inventory = patchEngine.assetInventory(codexDir);
     const report = { patched: false, skipped: [], codexVersion, files: [] };
     const originals = patchEngine.originalFiles(codexDir, codexVersion, memory.io);
     for (const [file, original] of originals) memory.io.writeFileSync(file, original);
@@ -1260,11 +1262,12 @@ function planPatches(codexDir = registeredCodexDir()) {
     }
     report.patched = report.files.length > 0;
     const observations = [...memory.reads].map(([file, value]) => ({ file, before: value.toString('utf8') }));
-    Object.defineProperty(report, 'plan', { value: { codexDir, originals, observations, adoptLegacy, fingerprint, refreshCache: originals.size > 0 && report.skipped.length === 0 } });
+    Object.defineProperty(report, 'plan', { value: { codexDir, originals, observations, inventory, directories: memory.directories, adoptLegacy, fingerprint, producerFingerprint: loadedPatchFingerprint, refreshCache: originals.size > 0 && report.skipped.length === 0 } });
     return report;
 }
 
 function patchCodex(codexDir = registeredCodexDir(), { dryRun = false } = {}) {
+    patchEngine.assertFresh(loadedPatchFingerprint);
     if (!codexDir) throw new Error('Registered OpenAI Codex extension not found');
     if (!dryRun) patchEngine.recoverPending(codexDir);
     const report = planPatches(codexDir);
@@ -1387,12 +1390,30 @@ function runPatchCycle(codexDir) {
 // arrives — patching a half-written bundle would leave it broken and the
 // marker check would not notice. Require the manifest to parse and the host
 // file's size to hold still; an unsettled install is retried on the next event.
+const assetWatchers = new Map();
 function installationSignature(codexDir) {
     try {
+        patchEngine.assertFresh(loadedPatchFingerprint);
+        const assetsPath = path.join(codexDir, 'webview/assets');
+        const assetsStat = nativeFs.statSync(assetsPath);
+        const identity = assetsStat.dev + ':' + assetsStat.ino;
+        let watch = assetWatchers.get(codexDir);
+        if (watch && watch.identity !== identity) {
+            watch.watcher.close();
+            assetWatchers.delete(codexDir);
+            watch = null;
+        }
+        if (!watch) {
+            watch = { generation: 0, identity };
+            watch.watcher = nativeFs.watch(assetsPath, { persistent: false }, () => { watch.generation++; });
+            watch.watcher.on('error', () => { watch.failed = true; watch.generation++; });
+            assetWatchers.set(codexDir, watch);
+        }
+        if (watch.failed) return null;
         return ['package.json', 'out/extension.js', 'webview/assets'].map((relative) => {
             const stat = nativeFs.statSync(path.join(codexDir, relative));
-            return [stat.size, stat.mtimeMs, stat.ino].join(':');
-        }).join('|');
+            return [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino].join(':');
+        }).join('|') + '|' + watch.generation;
     } catch (_) { return null; }
 }
 
@@ -1418,7 +1439,7 @@ function maybeRepatch() {
     if (cycleInFlight) return cycleInFlight;
     const codexDir = registeredCodexDir();
     const signature = codexDir && installationSignature(codexDir);
-    if (codexDir && codexDir === patchedDir && signature === patchedSignature) return Promise.resolve(true);
+    if (codexDir && signature && codexDir === patchedDir && signature === patchedSignature) return Promise.resolve(true);
     cycleInFlight = (async () => {
         try {
             if (!codexDir) throw new Error('Registered OpenAI Codex extension not found');
@@ -1493,6 +1514,8 @@ function activate(context) {
 
 function deactivate() {
     disposed = true;
+    for (const watch of assetWatchers.values()) watch.watcher.close();
+    assetWatchers.clear();
     const pending = workspaceTabs?.dispose();
     workspaceTabs = null;
     if (repatchTimer) clearTimeout(repatchTimer);
