@@ -386,3 +386,96 @@ test('legacy activation rejects another live process even in the same workspace'
         assert.deepEqual(archive.snapshot({}, 'race')[atom][key('race')], ['saved']);
     } finally { child.kill('SIGKILL'); fs.rmSync(root, { recursive: true, force: true }); }
 });
+test('native draft save and source delivery perform no synchronous filesystem operations', async t => {
+    const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-native-async-save-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const a = nativeArchiveFixture(root), view = a.addView('doc');
+    await a.host.codexTabsManageDrafts({ action: 'configure', workspaceId: 'A', activeIds: ['doc'] });
+    await a.host.sendPersistedAtomState(view);
+    a.messages.length = 0;
+    const synchronous = Object.keys(fs).filter(name => name.endsWith('Sync') && typeof fs[name] === 'function');
+    const spies = synchronous.map(name => t.mock.method(fs, name, () => { throw new Error('Synchronous filesystem operation: ' + name); }));
+    try {
+        await a.host.handleMessage(view, { type: 'persisted-atom-update', key: atom,
+            recordUpdate: { entries: { [key('doc')]: { value: [{ path: 'context.js', startLine: 3, endLine: 8 }] } } } });
+        await a.host.sendPersistedAtomState(view);
+        assert.equal(a.messages.length, 2);
+        assert.deepEqual(a.messages[0].message.value[key('doc')], [{ path: 'context.js', startLine: 3, endLine: 8 }]);
+        assert.deepEqual(a.messages[1].message.state[atom][key('doc')], a.messages[0].message.value[key('doc')]);
+        assert.equal(spies.reduce((count, spy) => count + spy.mock.calls.length, 0), 0);
+    } finally { for (const spy of spies) spy.mock.restore(); }
+    assert.deepEqual(new DraftArchive(memory(), root).record('doc').atoms[atom][key('doc')], [{ path: 'context.js', startLine: 3, endLine: 8 }]);
+});
+test('native ENOSPC before archive commit preserves the last delivery and allows retry', async t => {
+    const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-native-enospc-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const a = nativeArchiveFixture(root), view = a.addView('doc');
+    await a.host.codexTabsManageDrafts({ action: 'configure', workspaceId: 'A', activeIds: ['doc'] });
+    const save = value => a.host.handleMessage(view, { type: 'persisted-atom-update', key: atom,
+        recordUpdate: { entries: { [key('doc')]: { value } } } });
+    await save([{ path: 'old.js' }]);
+    const archive = new DraftArchive(memory(), root), committed = archive.record('doc');
+    a.messages.length = a.sharedWrites.length = a.sharedEvents.length = a.broadcasts.length = 0;
+    const rename = t.mock.method(fs.promises, 'rename', async () => { throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); });
+    try {
+        await assert.rejects(save([{ path: 'new.js' }]), { code: 'ENOSPC' });
+        assert.equal(rename.mock.calls.length, 1);
+        assert.deepEqual(archive.record('doc'), committed);
+        assert.equal(a.messages.length, 0);
+        assert.equal(a.sharedWrites.length + a.sharedEvents.length + a.broadcasts.length, 0);
+        await a.host.sendPersistedAtomState(view);
+        assert.deepEqual(a.messages.at(-1).message.state[atom][key('doc')], [{ path: 'old.js' }]);
+    } finally { rename.mock.restore(); }
+    await save([{ path: 'new.js' }]);
+    assert.deepEqual(a.messages.at(-1).message.value[key('doc')], [{ path: 'new.js' }]);
+    assert.deepEqual(archive.record('doc').atoms[atom][key('doc')], [{ path: 'new.js' }]);
+    assert.notEqual(archive.record('doc').revision, committed.revision);
+    assert.equal(a.state.pendingUpdates.size, 0);
+});
+test('queued native prompt and attachment saves preserve immutable inputs and attachment order', async t => {
+    const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-native-immutable-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const promptAtom = 'composer-prompt-drafts-v2';
+    const a = nativeArchiveFixture(root), view = a.addView('doc');
+    await a.host.codexTabsManageDrafts({ action: 'configure', workspaceId: 'A', activeIds: ['doc'] });
+    await a.host.sendPersistedAtomState(view);
+    const freeze = value => {
+        if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); }
+        return value;
+    };
+    const attachments = [{ path: 'second.js', startLine: 20, endLine: 21 }, { path: 'first.js', startLine: 1, endLine: 4 }];
+    const messages = freeze([
+        { type: 'persisted-atom-update', key: promptAtom, recordUpdate: { entries: { [key('doc')]: { value: { prompt: { document: { content: [{ text: 'first prompt' }] } } } } } } },
+        { type: 'persisted-atom-update', key: atom, recordUpdate: { entries: { [key('doc')]: { value: attachments } } } },
+        { type: 'persisted-atom-update', key: promptAtom, recordUpdate: { entries: { [key('doc')]: { value: { prompt: 'latest prompt' } } } } },
+    ]);
+    const original = structuredClone(messages);
+    await Promise.all(messages.map(message => a.host.handleMessage(view, message)));
+    assert.deepEqual(messages, original);
+    await a.host.sendPersistedAtomState(view);
+    const saved = new DraftArchive(memory(), root).record('doc').atoms;
+    assert.deepEqual(saved[atom][key('doc')], attachments);
+    assert.deepEqual(saved[promptAtom][key('doc')], { prompt: 'latest prompt' });
+    assert.deepEqual(a.messages.at(-1).message.state[atom][key('doc')], attachments);
+    assert.deepEqual(a.messages.at(-1).message.state[promptAtom][key('doc')], { prompt: 'latest prompt' });
+    assert.equal(a.sharedWrites.length, 0);
+});
+test('native save followed immediately by close and reopen waits for durable data', async t => {
+    const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-native-save-reopen-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const a = nativeArchiveFixture(root), view = a.addView('doc');
+    await a.host.codexTabsManageDrafts({ action: 'configure', workspaceId: 'A', activeIds: ['doc'] });
+    await a.host.sendPersistedAtomState(view);
+    const save = a.host.handleMessage(view, { type: 'persisted-atom-update', key: atom,
+        recordUpdate: { entries: { [key('doc')]: { value: [{ path: 'unsent.js' }] } } } });
+    const close = a.host.codexTabsManageDrafts({ action: 'closed', workspaceId: 'A', id: 'doc' });
+    const reopen = a.host.codexTabsManageDrafts({ action: 'opened', workspaceId: 'A', id: 'doc' });
+    await Promise.all([save, close, reopen]);
+    await a.host.sendPersistedAtomState(view);
+    assert.deepEqual(a.messages.at(-1).message.state[atom][key('doc')], [{ path: 'unsent.js' }]);
+    const fresh = new DraftArchive(memory(), root).record('doc');
+    assert.deepEqual(fresh.atoms[atom][key('doc')], [{ path: 'unsent.js' }]);
+    assert.equal(fresh.closed, false);
+    assert.equal(fresh.workspaceId, 'A');
+    assert.equal(a.state.pendingUpdates.size, 0);
+});
