@@ -234,7 +234,7 @@ Object.assign(host, {
     this.editorPanels.set(panel, { uri: document.uri, initialRoute: "/Codex" });
     this.registerOnDidDisposeForWebviewPanel(panel);
     chunkViews.add(panel.webview);
-    await this.initializeWebview(panel.webview, "editor", panel.onDidDispose);
+    await this.initializeWebview(panel.webview, "panel", panel.onDidDispose);
   }
 });
 async function tick(ms) {
