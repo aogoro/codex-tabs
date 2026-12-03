@@ -35,6 +35,7 @@ function checkBundles(files, wrapperPath) {
     const table = read(files.table);
     const history = host.split('case"navigate-in-current-editor-tab":')[1]?.split('case"navigate-in-new-editor-tab":')[0] || '';
     const wrapper = read(wrapperPath);
+    const probeSupported = targets.readCodexVersion(path.dirname(path.dirname(files.host))) === '26.1123.92249';
     const command = wrapper.slice(wrapper.indexOf('async function openCodexTab('), wrapper.indexOf('async function addToThread'));
     return {
         separateHomeDocuments: wrapper.includes("Uri.file('/Codex')") && wrapper.includes('codexOpen=')
@@ -59,6 +60,12 @@ function checkBundles(files, wrapperPath) {
         homeRouteTable: table.includes('path:`/Codex`'),
         historyDispatch: /\.dispatchMessage\(`navigate-in-current-editor-tab`/.test(read(files.navigate)),
         historyInSourcePanel: history.includes('findPanelByWebview') && history.includes('sendMessageToPanel') && history.includes('codexTabsSetRoute'),
+        uiReadiness: !probeSupported || host.includes('codexTabsUiReadinessMeta(view, role, started)')
+            && /this\.webviewMetaTags\(([\w$]+)\)\+this\.codexTabsUiReadinessMeta\(\1,/.test(host)
+            && host.includes('this.codexTabsUiReadinessPrepare();this.codexMcpConnection=')
+            && host.includes('case"codex-tabs-ui-readiness":')
+            && route.includes('function __codexTabsUiReadinessV1(')
+            && /__codexTabsUiReadinessV1\([\w$]+\);[\w$]+\.dispatchMessage\(`codex-tabs-route-changed`/.test(route),
         routeBridge: route.includes('__codexTabsRouteBridgeV3') && route.includes('dispatchMessage(`codex-tabs-route-changed`'),
         restoredRoute: host.includes('codexTabsKey:__tabsKey') && host.includes('codexTabsSetRoute('),
         renderedTitle: read(files.title).includes('function __codexTabsUseTitleRoute()')

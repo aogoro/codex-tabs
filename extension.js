@@ -20,6 +20,7 @@ const draftIdentity = require('./lib/draft-identity');
 const { createDraftCommands } = require('./lib/draft-commands');
 const { patchDraftArchiveHost, patchDraftArchiveRenderer } = require('./lib/draft-archive');
 const { createPanelSlots } = require('./lib/panel-slots');
+const uiReadiness = require('./lib/ui-readiness');
 
 const CODEX_EXT_ID = 'openai.chatgpt';
 const PATCH_MARKER = 'path:`/Codex`';
@@ -319,11 +320,24 @@ function codexTabsMethods(ids) {
         if (this.isPanelAlive(panel) && entry.initialRoute === route && entry.codexTabsTitleSequence === sequence)
             await this.codexTabsRefreshTitle(panel, entry, id, hostId);
     }
+    codexTabsReadLocalSummary(id) {
+        const connection = this.codexMcpConnection;
+        const connections = this.codexTabsSummaryReads ??= new WeakMap();
+        let reads = connections.get(connection);
+        if (!reads) connections.set(connection, reads = new Map());
+        if (reads.has(id)) return reads.get(id);
+        const request = Promise.resolve(connection.request("thread/read", {threadId:id, includeTurns:false}))
+            .finally(()=>{
+                if (reads.get(id) === request) reads.delete(id);
+            });
+        reads.set(id, request);
+        return request;
+    }
     async codexTabsRefreshTitle(panel, entry, id, hostId) {
         if (!id || hostId !== "local") return;
         const sequence = entry.codexTabsTitleSequence;
         try {
-            const response = await this.codexMcpConnection.request("thread/read", {threadId:id, includeTurns:false});
+            const response = await this.codexTabsReadLocalSummary(id);
             if (response.error) throw response.error;
             const thread = response?.result?.thread;
             const label = thread?.name?.trim() || entry.codexTabsLabel || this.codexTabsPreview(thread?.preview);
@@ -395,6 +409,7 @@ function codexTabsMethods(ids) {
     }
     codexTabsNameUpdated(method, params, hostId) {
         if (method !== "thread/name/updated" || typeof params?.threadId !== "string") return;
+        if (hostId === "local") this.codexTabsSummaryReads?.get(this.codexMcpConnection)?.delete(params.threadId);
         const label = params.threadName?.trim();
         if (!label) return;
         for (const [panel, entry] of this.editorPanels) {
@@ -874,12 +889,16 @@ function patchPanelLifecycle(extensionPath, ids, report) {
                 const result = replaceLiteral(method, listeners[0], call);
                 // The provider owns one shutdown hook. Each live view owns its
                 // listeners and releases them on close, even if cleanup throws.
-                const helper = `codexTabsOnViewDispose(event, cleanup, ...listeners) {
+                // Create the shutdown closure outside any panel callback's scope.
+                const helper = `codexTabsLiveViewListeners() {
                     if (!this.codexTabsViewListeners) {
                         const live = this.codexTabsViewListeners = new Set();
                         this.subscriptions.push({dispose(){ for (const stop of live) stop(); }});
                     }
-                    const live = this.codexTabsViewListeners;
+                    return this.codexTabsViewListeners;
+                }
+                codexTabsOnViewDispose(event, cleanup, ...listeners) {
+                    const live = this.codexTabsLiveViewListeners();
                     const stop = () => {
                         live.delete(stop);
                         for (const listener of listeners.splice(0)) listener.dispose();
@@ -1014,6 +1033,23 @@ function patchRenderedTitle(content) {
         },[__path,${component[2]}.title]);`;
     const getRoute = `function __codexTabsUseTitleRoute(){return ${location[2]}(${location[3]}).value}`;
     return getRoute + content.slice(0, insert) + hook + content.slice(insert);
+}
+
+function patchUiReadiness(assetsDir, extensionPath, ids, report) {
+    const routePath = path.join(assetsDir, targets.findRouteAssetFile(assetsDir));
+    const navigate = fs.readFileSync(path.join(assetsDir, targets.findNavigateFile(assetsDir)), 'utf8');
+    const bus = targets.messageBusImport(navigate);
+    return applyPatchGroup([
+        { id: 'ui-readiness-host-meta', file: extensionPath, marker: 'codexTabsUiReadinessMeta(view, role, started)',
+            transform: content => uiReadiness.patchHost(content, findBraceSpanEnd, ids.ns) },
+        { id: 'ui-readiness-host-message', file: extensionPath, marker: 'case"codex-tabs-ui-readiness":',
+            transform(content) {
+                const handler = hostMessageCase(content, 'codex-tabs-ui-readiness', 'this.codexTabsUiReadinessMessage(__tabsView,__tabsEvent);');
+                return handler ? replaceLiteral(content, 'case"navigate-in-new-editor-tab":', handler + 'case"navigate-in-new-editor-tab":') : null;
+            } },
+        { id: 'ui-readiness-renderer', file: routePath, marker: 'function __codexTabsUiReadinessV1(',
+            transform: content => uiReadiness.patchRenderer(content, bus ? '__codexTabsBus' : discoverDispatcher(content)) },
+    ], report);
 }
 
 function patchTabTitles(assetsDir, extensionPath, ids, report) {
@@ -1160,7 +1196,7 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 const summaryMatch = summary.exec(method);
                 if (!summaryMatch) return null;
                 method = replaceLiteral(method, `if(${summaryMatch[2]}!=null)try{`, `if(${summaryMatch[2]}!=null&&(${route}.hostId??"local")==="local")try{`);
-                method = replaceLiteral(method, summaryMatch[0], `const __tabsResponse=await this.codexMcpConnection.request("thread/read",{threadId:${summaryMatch[2]},includeTurns:false});if(__tabsResponse.error)throw __tabsResponse.error;const __tabsThread=__tabsResponse.result?.thread;let ${summaryMatch[1]}={preview:__tabsThread?.name?.trim()||__saved?.title||this.codexTabsPreview(__tabsThread?.preview),modelProvider:__tabsThread?.modelProvider};`);
+                method = replaceLiteral(method, summaryMatch[0], `const __tabsResponse=await this.codexTabsReadLocalSummary(${summaryMatch[2]});if(__tabsResponse.error)throw __tabsResponse.error;const __tabsThread=__tabsResponse.result?.thread;let ${summaryMatch[1]}={preview:__tabsThread?.name?.trim()||__saved?.title||this.codexTabsPreview(__tabsThread?.preview),modelProvider:__tabsThread?.modelProvider};`);
                 const titleAssign = new RegExp(`${escapeRegExp(panel)}\\.title=${escapeRegExp(ids.titleFn)}\\(([\\w$]+)\\)`);
                 const titleValue = titleAssign.exec(method)?.[1];
                 method = method.replace(titleAssign, (_, value) => `this.editorPanels.get(${panel})?.codexTabsTitleSequence===0&&this.codexTabsPresent(${panel},${route}.path,${route}.conversationId,${value}??__saved?.title??${route}.routeLabel)`);
@@ -1294,6 +1330,7 @@ function buildPatches(codexDir, io, report) {
             patchHistoryNavigation(assetsDir, extensionPath, ids, report);
             patchPanelLifecycle(extensionPath, ids, report);
             patchTabTitles(assetsDir, extensionPath, ids, report);
+            if (report.codexVersion === '26.1123.92249') patchUiReadiness(assetsDir, extensionPath, ids, report);
             const composerFile = path.join(assetsDir, targets.findRouteAssetFile(assetsDir));
             const chatGptFile = path.join(assetsDir, targets.findRouteTableFile(assetsDir));
             if (!draftIdentity.retainedDraftLookupUsesComposerKey(fs.readFileSync(composerFile, 'utf8'),
