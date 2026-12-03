@@ -92,13 +92,18 @@ function codexTabsMethods(ids) {
         this.codexTabsOpening ??= new Map();
         const existing = this.codexTabsDocuments.get(uriKey);
         if (existing && !existing.closed && (!existing.initialized || this.isPanelAlive(existing.panel))) {
+            // Finish metadata/import and placeholder setup before a foreground
+            // open initializes this document. Otherwise a late restore can
+            // replace the running renderer with its own loading page.
+            const opening = this.codexTabsOpening.get(uriKey);
+            if (opening && !(await opening)) return false;
+            if (existing.closed || this.codexTabsDocuments.get(uriKey) !== existing) return false;
             if (options?.restore !== true) {
                 existing.panel.reveal?.(options?.viewColumn, options?.preserveFocus === true);
                 return existing.initialize();
             }
             return true;
         }
-        if (this.codexTabsOpening.has(uriKey)) return this.codexTabsOpening.get(uriKey);
         const occupied = this.codexTabsPanelTypes.get(type);
         if (occupied && !occupied.closed && occupied.uri !== uriKey) throw new Error("Codex tab slot is already occupied");
         this.codexTabsWatchClosedTabs();

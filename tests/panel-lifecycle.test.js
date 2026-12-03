@@ -231,3 +231,23 @@ test('a late close keeps its full grace when an earlier batch expires during shu
     await f.tick(1499);
     assert.equal(f.store.get(key(2)).path, '/local/last');
 });
+
+test('foreground open waits for an in-flight restore of the same document', async () => {
+    const f = harness();
+    let release, initialized = 0;
+    f.host.globalState.getStored = () => new Promise(resolve => { release = resolve; });
+    f.host.resolveCustomEditor = async (_doc, panel) => {
+        initialized++;
+        f.host.editorPanels.set(panel, {});
+        panel.webview.html = 'native renderer';
+    };
+    const restore = f.host.codexTabsOpenDocument(uri(7), { slot: 1, restore: true });
+    const first = f.host.codexTabsOpenDocument(uri(7), { slot: 1 });
+    const second = f.host.codexTabsOpenDocument(uri(7), { slot: 1 });
+    assert.equal(initialized, 0);
+    release({ path: '/local/seven', title: 'Seven' });
+    assert.deepEqual(await Promise.all([restore, first, second]), [true, true, true]);
+    assert.equal(f.panels.length, 1);
+    assert.equal(initialized, 1);
+    assert.equal(f.panels[0].webview.html, 'native renderer');
+});
