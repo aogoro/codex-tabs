@@ -283,6 +283,23 @@ test('opening a panel preserves native broadcasts for concurrent shared preferen
     assert.equal(a.state.pendingPersistedAtomUpdates.size, 0);
     assert.equal(a.messages.at(-1).message.state['ordinary-preferences'].enabled, true);
 });
+test('a full panel sync sees attachments migrated by another archive instance', async t => {
+    const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-peer-migration-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const id = 'shared-document';
+    const a = nativeArchiveFixture(root, { 'persisted-atom-state': {
+        'composer-prompt-drafts-v2': { [key(id)]: 'prompt' },
+    } });
+    const view = a.addView(id);
+    await a.host.codexTabsManageDrafts({ action: 'configure', workspaceId: 'workspace', activeIds: [id] });
+    const peer = new DraftArchive(memory(), root);
+    await peer.migrate({ [atom]: { [key(id)]: ['legacy attachment'] } });
+    await a.host.sendPersistedAtomState(view);
+    const full = a.messages.at(-1).message.state;
+    assert.equal(full['composer-prompt-drafts-v2'][key(id)], 'prompt');
+    assert.deepEqual(full[atom][key(id)], ['legacy attachment']);
+});
+
 test('native configure atomically claims legacy source before initial body sync and resyncs its own view', async () => {
     const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-native-claim-'));
     try {
