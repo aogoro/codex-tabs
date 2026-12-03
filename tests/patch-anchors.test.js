@@ -277,3 +277,26 @@ test('the current native page title reaches the correct router for either effect
     assert.deepEqual(events.filter(e => e.type === 'codex-tabs-rendered-title').map(e => [e.path, e.title]),
         [['/local/a?hostId=remote', 'Одна тема'], ['/local/b?hostId=remote', 'Одна тема']]);
 });
+
+test('draft identity travels in escaped per-document metadata and managed webview lookup is indexed', async t => {
+    const f = fixture(t, { 'host.js': helpers.host, 'route-scope-a.js': helpers.route, 'use-navigate-to-local-conversation-a.js': helpers.hook });
+    patchTabTitles(f.dir, path.join(f.dir, 'host.js'), helpers.ids, { skipped: [] });
+    const { instance } = helpers.runHost(f.read('host.js'));
+    delete instance.findPanelByWebview;
+    const panel = { webview: {} };
+    const nonce = 'test"><img src=x>';
+    const document = { uri: helpers.uri('/Codex', new URLSearchParams({ codexOpen: nonce }).toString()) };
+    await instance.resolveCustomEditor(document, panel, {});
+    assert.equal(instance.codexTabsPanelsByView.get(panel.webview), panel);
+    assert.ok(instance.initialRouteMetaTag(panel).includes('content="' + encodeURIComponent(nonce) + '"'));
+    assert.ok(!instance.initialRouteMetaTag(panel).includes('<img'));
+    const unowned = {};
+    instance.editorPanels.set(unowned, { initialRoute: '/local/thread' });
+    assert.ok(!instance.initialRouteMetaTag(unowned).includes('codex-tabs-draft-identity'));
+    const keys = instance.editorPanels.keys;
+    instance.editorPanels.keys = () => assert.fail('indexed lookups must not scan other panels');
+    assert.equal(instance.findPanelByWebview(panel.webview), panel);
+    instance.editorPanels.keys = keys;
+    instance.editorPanels.delete(panel);
+    assert.equal(instance.findPanelByWebview(panel.webview), undefined);
+});

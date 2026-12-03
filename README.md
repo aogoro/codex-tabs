@@ -6,6 +6,10 @@ Codex-чаты во вкладках Cursor. Выбор чата из общей
 
 This unofficial extension requires the [OpenAI Codex extension](https://marketplace.visualstudio.com/items?itemName=openai.chatgpt). Codex Tabs opens editor panels using the native Codex conversation interface and its existing connection to the Codex app server. It modifies installed Codex JavaScript bundles to add in-tab navigation, persistence and title updates. Connector icons use Codex's normal loading behaviour.
 
+After a restart, restored tabs can show their saved titles before the Codex interface loads. Opening a restored tab loads its conversation. Once you have opened it, switching tabs keeps the editor in memory so you can return to an unfinished message or attachment.
+
+Each new Codex Tabs home tab has its own draft. If you had an unsent message in the shared home draft before upgrading, you can still find it on the home screen of the native Codex extension.
+
 | Command | macOS shortcut | Action |
 | --- | --- | --- |
 | Codex: Open | `Cmd+Shift+J` | Open another Codex home tab in the current editor group. |
