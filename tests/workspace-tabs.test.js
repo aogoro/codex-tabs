@@ -1064,3 +1064,73 @@ test('reopen and disposal cancel an in-flight batch without releasing a draft ow
     await new Promise(setImmediate);
     assert.equal(commands, 1);
 });
+
+test('fallback restoration selects saved tabs after its own realistic activation events in each group', async t => {
+    const uris = ['focus-a','focus-b','focus-c','focus-d'].map(owned);
+    const saved = snapshot(uris.map((uri, i) => [uri, i < 2 ? 1 : 2]));
+    saved.tabs[0].active = true;
+    saved.tabs[2].active = true;
+    const groups = [{viewColumn:1, tabs:[]}, {viewColumn:2, tabs:[]}], reveals = [], placements = [];
+    let current;
+    function select(group, selected) {
+        const previous = group.tabs.find(tab => tab.isActive);
+        if (previous && previous !== selected) previous.isActive = false;
+        selected.isActive = true;
+        if (previous && previous !== selected) current.event({changed:[previous]});
+        current.event({changed:[selected]});
+    }
+    current = processFixture(t, state({[WORKSPACE_TABS_KEY]:saved}), groups, {
+        openPanel:async (uri, options) => {
+            placements.push(options);
+            const group = groups.find(group => group.viewColumn === options.viewColumn);
+            const previous = group.tabs.find(tab => tab.isActive);
+            if (previous) previous.isActive = false;
+            const opened = Object.assign(tab(uri), {group, isActive:true});
+            group.tabs.push(opened);
+            current.event({opened:[opened]});
+            if (previous) current.event({changed:[previous]});
+            current.event({changed:[opened]});
+            return true;
+        },
+        revealPanel:async (uri, options) => {
+            reveals.push(uri.toString());
+            assert.equal(options.preserveFocus, true);
+            const group = groups.find(group => group.viewColumn === options.viewColumn);
+            select(group, group.tabs.find(tab => panelUri(tab).toString() === uri.toString()));
+        },
+    });
+    await current.controller.ready;
+    assert.deepEqual(reveals, [uris[0], uris[2]].map(uri => uri.toString()));
+    assert.deepEqual(groups.map(group => panelUri(group.tabs.find(tab => tab.isActive)).toString()), reveals);
+    assert.ok(placements.every(options => options.preserveFocus));
+});
+
+test('a manual selection during a pending fallback open prevents saved selection from overriding it', async t => {
+    const a = owned('manual-a'), b = owned('manual-b'), saved = snapshot([[a, 1], [b, 1]]);
+    saved.tabs[0].active = true;
+    const group = {viewColumn:1, tabs:[]};
+    let current;
+    current = processFixture(t, state({[WORKSPACE_TABS_KEY]:saved}), [group], {
+        openPanel:async uri => {
+            const previous = group.tabs.find(tab => tab.isActive);
+            if (previous) previous.isActive = false;
+            const opened = Object.assign(tab(uri), {group, isActive:true});
+            group.tabs.push(opened);
+            current.event({opened:[opened]});
+            if (previous) current.event({changed:[previous]});
+            current.event({changed:[opened]});
+            if (uri.toString() === b.toString()) {
+                await Promise.resolve();
+                // The user selects a file while the opening command is pending.
+                opened.isActive = false;
+                const selected = {group, isActive:true, input:{uri:h.uri('/file').with({scheme:'file'})}};
+                group.tabs.push(selected);
+                current.event({changed:[opened, selected]});
+            }
+            return true;
+        },
+        revealPanel:() => assert.fail('keep the user selection made during restore'),
+    });
+    await current.controller.ready;
+    assert.equal(group.tabs.find(tab => tab.isActive).input.uri.scheme, 'file');
+});
