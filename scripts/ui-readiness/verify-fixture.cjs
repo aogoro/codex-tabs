@@ -16,7 +16,7 @@ async function verify() {
         const page = await browser.newPage();
         await page.route('**/*', route => route.abort());
         await page.setContent(fs.readFileSync(path.join(__dirname, 'fixture.html'), 'utf8'));
-        await page.addScriptTag({ path: path.join(__dirname, 'probe.js') });
+        await page.addScriptTag({ path: path.join(__dirname, '../../lib/ui-readiness-probe.js') });
         await page.evaluate(() => {
             window.codexUiReadiness.start({
                 surface: 'native-panel', scenario: 'cold',
@@ -50,7 +50,7 @@ async function verify() {
         const create = require('./probe');
         await page.addScriptTag({ content: `globalThis.receipts = []; globalThis.embeddedProbe = (${create.toString()})(globalThis, {surface:'editor-tab', scenario:'warm', boundary:'renderer-bootstrap-script'}, report => globalThis.receipts.push(report));` });
         await page.evaluate(() => window.embeddedProbe.stop());
-        assert.equal(await page.evaluate(() => window.receipts.length), 5);
+        assert.equal(await page.evaluate(() => window.receipts.length), 6);
         assert.equal(await page.evaluate(() => window.receipts[0].boundary), 'renderer-bootstrap-script');
         console.log(JSON.stringify({ ok: true, scope: 'offline-dom-fixture', checks: [
             'delayed-history-and-composer', 'disabled-model-choice', 'fresh-message-after-click',

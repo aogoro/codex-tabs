@@ -20,6 +20,7 @@ const draftIdentity = require('./lib/draft-identity');
 const { createDraftCommands } = require('./lib/draft-commands');
 const { patchDraftArchiveHost, patchDraftArchiveRenderer } = require('./lib/draft-archive');
 const { createPanelSlots } = require('./lib/panel-slots');
+const uiReadiness = require('./lib/ui-readiness');
 
 const CODEX_EXT_ID = 'openai.chatgpt';
 const PATCH_MARKER = 'path:`/Codex`';
@@ -1034,6 +1035,23 @@ function patchRenderedTitle(content) {
     return getRoute + content.slice(0, insert) + hook + content.slice(insert);
 }
 
+function patchUiReadiness(assetsDir, extensionPath, ids, report) {
+    const routePath = path.join(assetsDir, targets.findRouteAssetFile(assetsDir));
+    const navigate = fs.readFileSync(path.join(assetsDir, targets.findNavigateFile(assetsDir)), 'utf8');
+    const bus = targets.messageBusImport(navigate);
+    return applyPatchGroup([
+        { id: 'ui-readiness-host-meta', file: extensionPath, marker: 'codexTabsUiReadinessMeta(view, role, started)',
+            transform: content => uiReadiness.patchHost(content, findBraceSpanEnd, ids.ns) },
+        { id: 'ui-readiness-host-message', file: extensionPath, marker: 'case"codex-tabs-ui-readiness":',
+            transform(content) {
+                const handler = hostMessageCase(content, 'codex-tabs-ui-readiness', 'this.codexTabsUiReadinessMessage(__tabsView,__tabsEvent);');
+                return handler ? replaceLiteral(content, 'case"navigate-in-new-editor-tab":', handler + 'case"navigate-in-new-editor-tab":') : null;
+            } },
+        { id: 'ui-readiness-renderer', file: routePath, marker: 'function __codexTabsUiReadinessV1(',
+            transform: content => uiReadiness.patchRenderer(content, bus ? '__codexTabsBus' : discoverDispatcher(content)) },
+    ], report);
+}
+
 function patchTabTitles(assetsDir, extensionPath, ids, report) {
     const routeFile = targets.findRouteAssetFile(assetsDir);
     const routePath = routeFile ? path.join(assetsDir, routeFile) : null;
@@ -1312,6 +1330,7 @@ function buildPatches(codexDir, io, report) {
             patchHistoryNavigation(assetsDir, extensionPath, ids, report);
             patchPanelLifecycle(extensionPath, ids, report);
             patchTabTitles(assetsDir, extensionPath, ids, report);
+            if (report.codexVersion === '26.1123.92249') patchUiReadiness(assetsDir, extensionPath, ids, report);
             const composerFile = path.join(assetsDir, targets.findRouteAssetFile(assetsDir));
             const chatGptFile = path.join(assetsDir, targets.findRouteTableFile(assetsDir));
             if (!draftIdentity.retainedDraftLookupUsesComposerKey(fs.readFileSync(composerFile, 'utf8'),
