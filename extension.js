@@ -640,6 +640,59 @@ function patchPanelLifecycle(extensionPath, ids, report) {
 
     return applyPatchGroup([
         {
+            id: 'release-closed-panel', file: extensionPath,
+            marker: 'const __codexTabsClosingView=',
+            transform(content) {
+                const head = /registerOnDidDisposeForWebviewPanel\(([\w$]+),[\w$]+=null\)\{this\.subscriptions\.push\(\1\.onDidDispose\(\(\)=>\{let ([\w$]+)=this\.getWebviewForPanel\(\1\);/.exec(content);
+                if (!head) return null;
+                const end = findBraceSpanEnd(content, content.indexOf('{', head.index));
+                const method = content.slice(head.index, end + 1);
+                const [, panel, view] = head;
+                if (!method.endsWith('}))}') || !method.includes(`this.workerBusMessageHandler.unregisterWebview(${view})`)) return null;
+                // Cursor invalidates panel.webview before onDidDispose fires.
+                const signature = method.slice(0, method.indexOf('{') + 1);
+                const nativeCleanup = method.slice(head[0].length, -4);
+                const replacement = `${signature}const __codexTabsClosingView=this.getWebviewForPanel(${panel});
+                    this.codexTabsOnViewDispose(${panel}.onDidDispose,()=>{
+                        const ${view}=__codexTabsClosingView;
+                        if(this.codexTabsLastPanel===${panel})this.codexTabsLastPanel=undefined;
+                        ${nativeCleanup}
+                    })}`;
+                return content.slice(0, head.index) + replacement + content.slice(end + 1);
+            },
+        },
+        {
+            id: 'release-webview-listeners', file: extensionPath,
+            marker: 'codexTabsOnViewDispose(event, cleanup, ...listeners)',
+            transform(content) {
+                const start = content.indexOf('async initializeWebview(');
+                if (start < 0) return null;
+                const end = findBraceSpanEnd(content, content.indexOf('{', start));
+                if (end < 0) return null;
+                const method = content.slice(start, end + 1);
+                const listeners = /this\.subscriptions\.push\(([\w$]+),([\w$]+)\(\(\)=>\{([\w$]+\.dispose\(\),this\.chunkedMessageSender\.dispose\([\w$]+\))\}\)\)/.exec(method);
+                if (!listeners) return null;
+                const call = `this.codexTabsOnViewDispose(${listeners[2]},()=>{${listeners[3]}},${listeners[1]})`;
+                const result = replaceLiteral(method, listeners[0], call);
+                // The provider owns one shutdown hook. Each live view owns its
+                // listeners and releases them on close, even if cleanup throws.
+                const helper = `codexTabsOnViewDispose(event, cleanup, ...listeners) {
+                    if (!this.codexTabsViewListeners) {
+                        const live = this.codexTabsViewListeners = new Set();
+                        this.subscriptions.push({dispose(){ for (const stop of live) stop(); }});
+                    }
+                    const live = this.codexTabsViewListeners;
+                    const stop = () => {
+                        live.delete(stop);
+                        for (const listener of listeners.splice(0)) listener.dispose();
+                    };
+                    listeners.push(event(() => { try { cleanup(); } finally { stop(); } }));
+                    live.add(stop);
+                }`;
+                return content.slice(0, start) + helper + result + content.slice(end + 1);
+            },
+        },
+        {
             // A /Codex home panel must not register the thread-follower IPC
             // handlers — it would compete with the panel that actually owns the
             // active thread. Only those handlers are skipped: everything else

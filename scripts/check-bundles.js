@@ -50,6 +50,8 @@ function checkBundles(files, wrapperPath) {
         scopedSelection: host.includes('this.codexTabsLastPanel=') && host.includes('.sendMessageToPanel(__codexTabsScopedSelection,{type:"add-context-file"'),
         panelIcon: targets.panelIconOnResolve(host) && targets.panelIconOnCreate(host),
         titleIconDeduplicated: targets.titleIconDedupApplied(host),
+        closedPanelCleanup: host.includes('const __codexTabsClosingView=this.getWebviewForPanel(')
+            && host.includes('codexTabsOnViewDispose(event, cleanup, ...listeners)'),
         homeFollower: targets.homeFollowerIsolated(host),
         nativeSession: targets.hostAppViewIntact(host),
         nativeLogos: !host.includes('/^\\/aip\\/connectors\\/[^/]+\\/logo\\?/.test('),
