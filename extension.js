@@ -888,12 +888,16 @@ function patchPanelLifecycle(extensionPath, ids, report) {
                 const result = replaceLiteral(method, listeners[0], call);
                 // The provider owns one shutdown hook. Each live view owns its
                 // listeners and releases them on close, even if cleanup throws.
-                const helper = `codexTabsOnViewDispose(event, cleanup, ...listeners) {
+                // Create the shutdown closure outside any panel callback's scope.
+                const helper = `codexTabsLiveViewListeners() {
                     if (!this.codexTabsViewListeners) {
                         const live = this.codexTabsViewListeners = new Set();
                         this.subscriptions.push({dispose(){ for (const stop of live) stop(); }});
                     }
-                    const live = this.codexTabsViewListeners;
+                    return this.codexTabsViewListeners;
+                }
+                codexTabsOnViewDispose(event, cleanup, ...listeners) {
+                    const live = this.codexTabsLiveViewListeners();
                     const stop = () => {
                         live.delete(stop);
                         for (const listener of listeners.splice(0)) listener.dispose();
