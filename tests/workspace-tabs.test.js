@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
+const { EventEmitter } = require('node:events');
 const h = require('./helpers.cjs');
 const { createWorkspaceTabs, WORKSPACE_TABS_KEY, isOwnedUri, PANEL_PREFIX, OPEN_PANEL, tabUri, validEntries } = require('../lib/workspace-tabs');
 const { createPanelSlots } = require('../lib/panel-slots');
@@ -367,10 +369,10 @@ test('extension activation wires workspace recovery after a safe patch gate', as
     });
     process.vscode.commands.registerCommand = disposable;
     Object.assign(process.vscode.window, { onDidChangeWindowState: disposable, showErrorMessage() {}, showWarningMessage: async () => undefined, showInformationMessage: async () => undefined });
-    const loaded = h.load(process.vscode, { setTimeout: callback => { queueMicrotask(callback); return {}; }, clearTimeout() {}, console: { error() {}, warn() {}, log() {} } });
+    const loaded = h.load(process.vscode, { requireOverrides: { fs: { ...fs, watch: fixtureWatch } }, setTimeout: callback => { queueMicrotask(callback); return {}; }, clearTimeout() {}, console: { error() {}, warn() {}, log() {} } });
     t.after(() => loaded.api.deactivate());
     loaded.api.activate({ workspaceState: workspace, subscriptions: [] });
-    await new Promise(setImmediate);
+    await recoveryReady(loaded);
     assert.deepEqual(process.calls.map(call => call[1].toString()), [a.toString()]);
     await loaded.api.deactivate();
 });
@@ -828,6 +830,20 @@ test('legacy migration resolves the live identity after a Cursor full model rebu
     assert.deepEqual(group.tabs, [replacement]);
 });
 
+// Startup watcher races are exercised by startup-worker.test.js. These fixtures
+// observe workspace registration and restoration after the real worker gate.
+function fixtureWatch() {
+    const watcher = new EventEmitter();
+    watcher.close = () => {};
+    return watcher;
+}
+
+async function recoveryReady(loaded) {
+    assert.equal(await loaded.api.helpers.maybeRepatch(), true, 'workspace recovery requires a completed worker verification');
+    await vm.runInContext('workspaceTabs.ready', loaded.context);
+    await new Promise(setImmediate);
+}
+
 function activateRecovery(t, current, installation, extras = {}) {
     current.controller.dispose();
     const disposable = () => ({dispose() {}});
@@ -837,7 +853,7 @@ function activateRecovery(t, current, installation, extras = {}) {
     });
     current.vscode.commands.registerCommand = disposable;
     Object.assign(current.vscode.window, {onDidChangeWindowState:disposable, showErrorMessage() {}, showWarningMessage:async () => undefined, showInformationMessage:async () => undefined});
-    const loaded = h.load(current.vscode, {setTimeout:callback => {queueMicrotask(callback); return {};}, clearTimeout() {}, console:{error() {}, warn() {}, log() {}}, ...extras});
+    const loaded = h.load(current.vscode, {requireOverrides: { fs: { ...fs, watch: fixtureWatch } }, setTimeout:callback => {queueMicrotask(callback); return {};}, clearTimeout() {}, console:{error() {}, warn() {}, log() {}}, ...extras});
     t.after(() => loaded.api.deactivate());
     loaded.api.activate({workspaceState:current.workspaceState, subscriptions:[]});
     return loaded;
@@ -855,8 +871,8 @@ test('early activation registers saved native types even when every tab is alrea
         if (command === 'codexTabs.registerDocuments') { registrations.push(args[0]); return true; }
         return execute(command, ...args);
     };
-    activateRecovery(t, current, installation);
-    await new Promise(setImmediate);
+    const loaded = activateRecovery(t, current, installation);
+    await recoveryReady(loaded);
     assert.ok(registrations.length >= 1);
     assert.deepEqual(JSON.parse(JSON.stringify(registrations[0])), [{uri:uri.toString(), slot:4}]);
     assert.equal(current.calls.length, 0);
@@ -868,20 +884,22 @@ test('serializers register before the first full model and fallback waits for na
     const uri = owned('early-model'), workspace = state({[WORKSPACE_TABS_KEY]:{version:1, tabs:[{uri:uri.toString(), viewColumn:1, slot:1}]}});
     const current = processFixture(t, workspace);
     current.workspaceState = workspace;
-    let registered = false;
+    let registered = false, finishRegistration;
+    const registrationReady = new Promise(resolve => { finishRegistration = resolve; });
     const execute = current.vscode.commands.executeCommand;
     current.vscode.commands.executeCommand = (command, ...args) => {
-        if (command === 'codexTabs.registerDocuments') { registered = true; return true; }
+        if (command === 'codexTabs.registerDocuments') { registered = true; finishRegistration(); return true; }
         return execute(command, ...args);
     };
-    activateRecovery(t, current, installation);
-    await new Promise(setImmediate);
+    const loaded = activateRecovery(t, current, installation);
+    assert.equal(await loaded.api.helpers.maybeRepatch(), true);
+    await registrationReady;
     assert.equal(registered, true);
     assert.equal(current.calls.length, 0, 'an empty early API model is not missing editors');
     const group = {viewColumn:1, tabs:[{input:{viewType:'mainThreadWebview-' + PANEL_PREFIX + 'slot-1'}}]};
     current.vscode.window.tabGroups.all.push(group);
     current.groupEvent({opened:[group]});
-    await new Promise(setImmediate);
+    await vm.runInContext('workspaceTabs.ready', loaded.context);
     assert.equal(current.calls.length, 0, 'native revival wins without another panel');
 });
 
@@ -913,11 +931,10 @@ test('a successful repatch resumes registration and recovery after a temporary g
     const loaded = activateRecovery(t, current, {get dir() { return available ? installation.dir : installation.dir + '-absent'; }}, {
         setTimeout(callback, ms) { if (ms === 1500) queueMicrotask(callback); return {}; },
     });
-    await new Promise(setImmediate);
+    assert.equal(await loaded.api.helpers.maybeRepatch(), false, 'the unavailable installation must finish failing before it becomes available');
     assert.equal(current.calls.length, 0);
     available = true;
-    assert.equal(await loaded.api.helpers.maybeRepatch(), true);
-    await new Promise(setImmediate);
+    await recoveryReady(loaded);
     assert.ok(registrations >= 1);
     assert.deepEqual(current.calls.map(call => call[1].toString()), [uri.toString()]);
 });
@@ -975,7 +992,7 @@ test('mixed saved legacy and owned documents register only supported serializer 
         return execute(command, ...args);
     };
     const loaded = activateRecovery(t, current, installation);
-    await new Promise(setImmediate);
+    await recoveryReady(loaded);
     assert.equal(current.calls.length, 2, 'the legacy home imports independently');
     await loaded.api.helpers.maybeRepatch();
     await new Promise(setImmediate);

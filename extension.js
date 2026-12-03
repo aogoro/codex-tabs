@@ -7,7 +7,9 @@ catch (error) {
 const nativeFs = require('fs');
 let fs = nativeFs;
 const patchEngine = require('./lib/patch-engine');
-const loadedPatchFingerprint = patchEngine.assertFresh();
+const loadedPatchFingerprint = patchEngine.loadedFingerprint;
+const { installationMetadata, implementationMetadata } = require('./lib/runtime-verification');
+const loadedImplementationMetadata = implementationMetadata();
 const path = require('path');
 const { wrap } = require('node:module');
 const { Script } = require('node:vm');
@@ -24,7 +26,6 @@ const PATCH_MARKER = 'path:`/Codex`';
 // Codex keeps writing files for a moment after the extension registry reports
 // the update, hence the debounce before patching and the settle check after.
 const REPATCH_DEBOUNCE_MS = 3000;
-const INSTALL_SETTLE_MS = 1500;
 
 
 // Codex renames both parameters of its dispatch method between builds. Bind
@@ -478,10 +479,6 @@ function requireDiscovery(ids, label) {
 }
 
 // --- Utility ---
-
-function delay(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function makeCodexNewTabUri() {
     const nonce = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -1165,6 +1162,7 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 method = replaceLiteral(method, `if(${summaryMatch[2]}!=null)try{`, `if(${summaryMatch[2]}!=null&&(${route}.hostId??"local")==="local")try{`);
                 method = replaceLiteral(method, summaryMatch[0], `const __tabsResponse=await this.codexMcpConnection.request("thread/read",{threadId:${summaryMatch[2]},includeTurns:false});if(__tabsResponse.error)throw __tabsResponse.error;const __tabsThread=__tabsResponse.result?.thread;let ${summaryMatch[1]}={preview:__tabsThread?.name?.trim()||__saved?.title||this.codexTabsPreview(__tabsThread?.preview),modelProvider:__tabsThread?.modelProvider};`);
                 const titleAssign = new RegExp(`${escapeRegExp(panel)}\\.title=${escapeRegExp(ids.titleFn)}\\(([\\w$]+)\\)`);
+                const titleValue = titleAssign.exec(method)?.[1];
                 method = method.replace(titleAssign, (_, value) => `this.editorPanels.get(${panel})?.codexTabsTitleSequence===0&&this.codexTabsPresent(${panel},${route}.path,${route}.conversationId,${value}??__saved?.title??${route}.routeLabel)`);
                 const dispose = /([\w$]+)!=null&&this.registerOnDidDisposeForWebviewPanel\(([\w$]+),\1\)/.exec(method);
                 if (!dispose) return null;
@@ -1173,6 +1171,38 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 if (tail < 0 || !method.includes('this.previewLoader.fetchConversationPreviews()')) return null;
                 const tailStart = method.lastIndexOf(',', tail);
                 method = method.slice(0, tailStart) + '}';
+                const summaryStart = method.indexOf(`if(${summaryMatch[2]}!=null&&(${route}.hostId??"local")==="local")try{`);
+                const catchStart = method.indexOf('catch', summaryStart);
+                const catchEnd = findBraceSpanEnd(method, method.indexOf('{', catchStart));
+                const rendererStart = method.indexOf('this.initializeWebview(', catchEnd);
+                const rendererComma = method.lastIndexOf(',', rendererStart);
+                if (summaryStart < 0 || catchStart < 0 || catchEnd < 0 || rendererStart < 0 || rendererComma < catchEnd) return null;
+                const renderer = method.slice(rendererComma + 1, -1);
+                let metadata = method.slice(summaryStart, rendererComma);
+                if (titleValue) metadata = replaceLiteral(metadata, `label:${titleValue}??void 0`, `label:__tabsEntry.codexTabsLabel??${titleValue}??void 0`);
+                let earlyDispose = '';
+                // Older bundles install the close handler after the summary. It
+                // must own the panel before the independent renderer can start.
+                const disposeCall = `this.registerOnDidDisposeForWebviewPanel(${dispose[2]},${dispose[1]})`;
+                if (method.indexOf(disposeCall) > summaryStart) {
+                    if (metadata.endsWith(disposeCall)) {
+                        metadata = metadata.slice(0, -disposeCall.length);
+                        if (metadata.endsWith(',')) metadata = metadata.slice(0, -1);
+                    } else metadata = replaceLiteral(metadata, disposeCall + ',', '');
+                    earlyDispose = disposeCall + ';';
+                }
+                const split = catchEnd + 1 - summaryStart;
+                metadata = metadata.slice(0, split) + ';if(!__tabsCurrent())return;' + metadata.slice(split);
+                const managed = `${doc}.uri.path==="/Codex"&&new URLSearchParams(${doc}.uri.query).get("codexOpen")||${panel}.viewType?.startsWith(${JSON.stringify(PANEL_PREFIX)})`;
+                const background = `if(${managed}){${earlyDispose}
+                    const __tabsEntry=this.editorPanels.get(${panel});
+                    const __tabsCurrent=()=>!${token}?.isCancellationRequested&&this.isPanelAlive(${panel})
+                        &&this.editorPanels.get(${panel})===__tabsEntry&&__tabsEntry.initialRoute===${route}.path
+                        &&__tabsEntry.codexTabsThread===${route}.conversationId&&__tabsEntry.codexTabsHost===(${route}.hostId??"local");
+                    void(async()=>{${metadata}})().catch(error=>this.logger.warning("Unable to restore Codex tab metadata",{safe:{},sensitive:{error}}));
+                    ${renderer};return;
+                }`;
+                method = method.slice(0, summaryStart) + background + method.slice(summaryStart);
                 return content.slice(0, start) + method + content.slice(end + 1);
             },
         },
@@ -1246,9 +1276,9 @@ function patchScopedSelection(extensionPath, report) {
 
 // --- Main ---
 
-function registeredCodexDir() {
+function registeredCodexDir(onRegistered) {
     const extension = vscode && vscode.extensions.getExtension(CODEX_EXT_ID);
-    return targets.findCodexExtDir(extension && extension.extensionPath);
+    return targets.findCodexExtDir(extension && extension.extensionPath, undefined, onRegistered);
 }
 
 function buildPatches(codexDir, io, report) {
@@ -1348,13 +1378,13 @@ function planPatches(codexDir = registeredCodexDir()) {
     return report;
 }
 
-function patchCodex(codexDir = registeredCodexDir(), { dryRun = false } = {}) {
+function patchCodex(codexDir = registeredCodexDir(), { dryRun = false, beforeWrite } = {}) {
     patchEngine.assertFresh(loadedPatchFingerprint);
     if (!codexDir) throw new Error('Registered OpenAI Codex extension not found');
-    if (!dryRun) patchEngine.recoverPending(codexDir);
+    if (!dryRun) patchEngine.recoverPending(codexDir, { beforeWrite });
     const report = planPatches(codexDir);
     if (dryRun || report.fastPath || (!report.patched && !report.plan.adoptLegacy && !report.plan.refreshCache)) return report;
-    return patchEngine.commitPlan(report.plan.codexDir, report, report.plan.originals, report.plan.observations);
+    return patchEngine.commitPlan(report.plan.codexDir, report, report.plan.originals, report.plan.observations, { beforeWrite });
 }
 
 // --- Activation ---
@@ -1363,6 +1393,11 @@ let patchedDir = null;      // install the last patch cycle ran against
 let warnedDriftDir = null;  // install we already warned needs a reload
 let cycleInFlight = null;
 let patchedSignature = null;
+let verifiedFiles = [];
+let lifecycleGeneration = 0;
+let registryGeneration = 0;
+const pendingCycles = new Set();
+const pendingWorkers = new Set();
 let retryCount = 0;
 let disposed = false;
 let repatchTimer = null;
@@ -1401,12 +1436,13 @@ function workspaceTabsSeed(context) {
 }
 
 function offerReload(message, kind, extraChoice) {
+    const generation = lifecycleGeneration;
     const show = kind === 'warning'
         ? vscode.window.showWarningMessage
         : vscode.window.showInformationMessage;
     const choices = extraChoice ? ['Reload', extraChoice] : ['Reload'];
     return show.call(vscode.window, message, ...choices).then((choice) => {
-        if (choice === 'Reload') {
+        if (choice === 'Reload' && !disposed && lifecycleGeneration === generation) {
             vscode.commands.executeCommand('workbench.action.reloadWindow');
         }
         return choice;
@@ -1460,8 +1496,7 @@ function reloadRequired(codexDir, codexVersion) {
     return null;
 }
 
-function runPatchCycle(codexDir) {
-    const { patched, skipped, codexVersion } = patchCodex(codexDir);
+function runPatchCycle(codexDir, { patched, skipped, codexVersion }) {
     const pending = reloadRequired(codexDir, codexVersion);
 
     if (pending && warnedDriftDir !== codexDir) {
@@ -1494,39 +1529,66 @@ function runPatchCycle(codexDir) {
 // file's size to hold still; an unsettled install is retried on the next event.
 const assetWatchers = new Map();
 let assetWatcherEpoch = 0;
-function installationSignature(codexDir) {
+function installationSignature(codexDir, files = verifiedFiles) {
     try {
-        patchEngine.assertFresh(loadedPatchFingerprint);
-        const assetsPath = path.join(codexDir, 'webview/assets');
-        const assetsStat = nativeFs.statSync(assetsPath);
-        const identity = assetsStat.dev + ':' + assetsStat.ino;
+        if (implementationMetadata() !== loadedImplementationMetadata) return null;
         let watch = assetWatchers.get(codexDir);
+        const identity = ['webview/assets', 'out', '.codex-tabs'].map(relative => {
+            try {
+                const stat = nativeFs.lstatSync(path.join(codexDir, relative));
+                if (stat.isSymbolicLink()) throw new Error('Symlink watch directory');
+                return stat.dev + ':' + stat.ino;
+            } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+        }).join('|');
         if (watch && (watch.identity !== identity || watch.failed)) {
-            watch.watcher.close();
+            for (const watcher of watch.watchers) watcher.close();
             assetWatchers.delete(codexDir);
             watch = null;
         }
         if (!watch) {
-            watch = { generation: 0, epoch: ++assetWatcherEpoch, identity };
-            watch.watcher = nativeFs.watch(assetsPath, { persistent: false }, () => { watch.generation++; });
-            watch.watcher.on('error', () => { watch.failed = true; watch.generation++; });
+            watch = { generation: 0, epoch: ++assetWatcherEpoch, identity, watchers: [] };
+            try {
+                for (const relative of ['webview/assets', 'out', '.codex-tabs']) {
+                    const dir = path.join(codexDir, relative);
+                    if (!nativeFs.existsSync(dir)) continue;
+                    const watcher = nativeFs.watch(dir, { persistent: false }, () => { watch.generation++; });
+                    watcher.on('error', () => { watch.failed = true; watch.generation++; });
+                    watch.watchers.push(watcher);
+                }
+            } catch (error) {
+                for (const watcher of watch.watchers) watcher.close();
+                throw error;
+            }
             assetWatchers.set(codexDir, watch);
         }
         if (watch.failed) return null;
-        return ['package.json', 'out/extension.js', 'webview/assets'].map((relative) => {
-            const stat = nativeFs.statSync(path.join(codexDir, relative));
-            return [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino].join(':');
-        }).join('|') + '|' + watch.epoch + ':' + watch.generation;
+        return installationMetadata(codexDir, files) + '|' + watch.epoch + ':' + watch.generation;
     } catch (_) { return null; }
 }
 
-async function installSettled(codexDir) {
-    if (!targets.readCodexVersion(codexDir)) return false;
-    const before = installationSignature(codexDir);
-    if (!before) return false;
-    await delay(INSTALL_SETTLE_MS);
-    return installationSignature(codexDir) === before;
+function startPatchWorker(codexDir, revalidate = false, runtimeGuard, readOnly = false) {
+    return new Promise((resolve, reject) => {
+        const { Worker } = require('node:worker_threads');
+        const cancellation = new Int32Array(new SharedArrayBuffer(4));
+        pendingWorkers.add(cancellation);
+        let worker;
+        try { worker = new Worker(path.join(__dirname, 'lib', 'patch-worker.js'), {
+            workerData: { codexDir, fingerprint: loadedPatchFingerprint, revalidate, runtimeGuard, readOnly, cancellation: cancellation.buffer },
+        });
+        } catch (error) { pendingWorkers.delete(cancellation); reject(error); return; }
+        let result;
+        worker.on('message', message => { result = message; });
+        worker.on('error', reject);
+        worker.on('exit', code => {
+            pendingWorkers.delete(cancellation);
+            if (code !== 0) reject(new Error('Codex patch worker exited with code ' + code));
+            else if (!result) reject(new Error('Codex patch worker returned no verification result'));
+            else resolve(result);
+        });
+        // Do not terminate on deactivate: the worker may hold a transaction lock.
+    });
 }
+
 
 function scheduleRetry() {
     if (disposed || retryCount >= 3 || repatchTimer) return;
@@ -1539,10 +1601,13 @@ function scheduleRetry() {
 
 function resumeWorkspaceRecovery() {
     if (disposed || !prepareWorkspaceDocuments) return;
+    const generation = lifecycleGeneration;
     void prepareWorkspaceDocuments().then(prepared => {
-        if (prepared && !disposed) return workspaceTabs?.retryRestore();
+        if (disposed || lifecycleGeneration !== generation) return;
+        if (prepared) return workspaceTabs?.retryRestore();
         if (!prepared) scheduleRetry();
     }).catch(error => {
+        if (disposed || lifecycleGeneration !== generation) return;
         console.error('[codex-tabs] workspace registration:', error);
         scheduleRetry();
     });
@@ -1551,38 +1616,91 @@ function resumeWorkspaceRecovery() {
 function maybeRepatch() {
     if (disposed) return Promise.resolve(false);
     if (cycleInFlight) return cycleInFlight;
-    const codexDir = registeredCodexDir();
+    let runtimeGuard;
+    let readOnly = false;
+    let selectionError;
+    const codexDir = registeredCodexDir(selected => {
+        if (!selected) { readOnly = true; return; }
+        try { runtimeGuard = require('./lib/registry').runtimeGuard(selected, __dirname, loadedPatchFingerprint); }
+        catch (error) { selectionError = error; }
+    });
     const signature = codexDir && installationSignature(codexDir);
-    if (codexDir && signature && codexDir === patchedDir && signature === patchedSignature) {
+    if (!selectionError && codexDir && signature && codexDir === patchedDir && signature === patchedSignature) {
         resumeWorkspaceRecovery();
         return Promise.resolve(true);
     }
-    cycleInFlight = (async () => {
+    const generation = lifecycleGeneration;
+    const registry = registryGeneration;
+    const current = () => !disposed && lifecycleGeneration === generation;
+    let cancel;
+    const cycle = (async () => {
         try {
             if (!codexDir) throw new Error('Registered OpenAI Codex extension not found');
-            if (!(await installSettled(codexDir))) { scheduleRetry(); return false; }
-            if (disposed) return false;
-            runPatchCycle(codexDir);
-            patchedDir = codexDir;
-            patchedSignature = installationSignature(codexDir);
-            retryCount = 0;
-            return true;
+            if (selectionError) throw selectionError;
+            if (implementationMetadata() !== loadedImplementationMetadata) throw new Error('Codex Tabs implementation changed on disk; reload the extension before patching');
+            for (let attempt = 0; attempt < 2; attempt++) {
+                installationSignature(codexDir);
+                const watch = assetWatchers.get(codexDir);
+                const watchGeneration = watch?.generation;
+                const result = await Promise.race([startPatchWorker(codexDir, attempt > 0, runtimeGuard, readOnly), new Promise(resolve => {
+                    cancel = () => resolve(null);
+                    pendingCycles.add(cancel);
+                })]);
+                pendingCycles.delete(cancel);
+                // Watch notifications are asynchronous. Drain queued events
+                // before accepting the worker's receipt for this activation.
+                await new Promise(resolve => require('node:timers').setImmediate(resolve));
+                if (!current()) return false;
+                if (registryGeneration !== registry || registeredCodexDir() !== codexDir || result.unsettled) {
+                    scheduleRetry();
+                    return false;
+                }
+                if (attempt === 0) runPatchCycle(codexDir, result.report);
+                const receipt = result.signature;
+                const after = installationSignature(codexDir, result.files);
+                const activeWatch = assetWatchers.get(codexDir);
+                if (receipt && after && activeWatch === watch && activeWatch.generation === watchGeneration &&
+                    installationMetadata(codexDir, result.files) === receipt) {
+                    verifiedFiles = result.files;
+                    patchedDir = codexDir;
+                    patchedSignature = result.cacheable === false ? null : after;
+                    retryCount = 0;
+                    return true;
+                }
+                // Own transaction writes also notify the watchers. Revalidate
+                // once inside the original gate so an early hotkey still opens.
+                patchedSignature = null;
+            }
+            scheduleRetry();
+            return false;
         } catch (error) {
+            if (!current()) return false;
             console.error('[codex-new-tab] patch failed:', error.message);
             vscode.window.showErrorMessage('Codex tab patch failed: ' + error.message);
+            patchedSignature = null;
             scheduleRetry();
             return false;
         }
-    })().finally(() => { cycleInFlight = null; });
-    void cycleInFlight.then(success => {
-        // Do not await restoration from its own patch gate.
-        if (success) resumeWorkspaceRecovery();
+    })().finally(() => {
+        pendingCycles.delete(cancel);
+        if (cycleInFlight === cycle) cycleInFlight = null;
     });
-    return cycleInFlight;
+    cycleInFlight = cycle;
+    void cycle.then(success => {
+        if (success && current()) resumeWorkspaceRecovery();
+    });
+    return cycle;
 }
 
 function activate(context) {
+    lifecycleGeneration++;
+    for (const cancel of pendingCycles) cancel();
+    for (const cancellation of pendingWorkers) Atomics.store(cancellation, 0, 1);
+    cycleInFlight = null;
+    patchedSignature = null;
     disposed = false;
+    const generation = lifecycleGeneration;
+    const current = () => !disposed && lifecycleGeneration === generation;
     if (context.workspaceState && vscode.window.tabGroups) {
         workspaceTabs?.dispose();
         panelSlots = createPanelSlots(executeOpenPanel);
@@ -1592,7 +1710,7 @@ function activate(context) {
         let registration;
         let registeredSignature;
         prepareWorkspaceDocuments = () => {
-            if (disposed) return Promise.resolve(false);
+            if (!current()) return Promise.resolve(false);
             if (registration) return registration;
             const dir = registeredCodexDir();
             if (reloadRequired(dir, dir && targets.readCodexVersion(dir))) return Promise.resolve(false);
@@ -1607,8 +1725,8 @@ function activate(context) {
             if (signature === registeredSignature) return Promise.resolve(true);
             const documents = [...bindings.values()];
             registration = draftCommands.configure(documents.map(entry => vscode.Uri.parse(entry.uri)))
-                .then(() => !documents.length || vscode.commands.executeCommand('codexTabs.registerDocuments', documents))
-                .then(result => { if (result === true) registeredSignature = signature; return result === true; })
+                .then(() => current() && (!documents.length || vscode.commands.executeCommand('codexTabs.registerDocuments', documents)))
+                .then(result => { if (current() && result === true) registeredSignature = signature; return current() && result === true; })
                 .finally(() => { registration = undefined; });
             return registration;
         };
@@ -1632,10 +1750,11 @@ function activate(context) {
             confirmClosed: uris => vscode.commands.executeCommand('codexTabs.confirmClosed', uris),
             async beforeRestore() {
                 if (!(await maybeRepatch())) return false;
+                if (!current()) return false;
                 if (!(await prepareWorkspaceDocuments())) return false;
                 // Register serializers first: native revival may itself cause
                 // the first complete tab model to arrive.
-                return await modelReady && !disposed;
+                return await modelReady && current();
             },
         });
         context.subscriptions.push(workspaceTabs);
@@ -1648,6 +1767,8 @@ function activate(context) {
     );
 
     const scheduleRepatch = () => {
+        if (!current()) return;
+        registryGeneration++;
         retryCount = 0;
         patchedSignature = null;
         if (repatchTimer) clearTimeout(repatchTimer);
@@ -1667,7 +1788,10 @@ function activate(context) {
             if (state.focused) void maybeRepatch();
         }),
         new vscode.Disposable(() => {
+            if (!current()) return;
             disposed = true;
+            for (const cancel of pendingCycles) cancel();
+            for (const cancellation of pendingWorkers) Atomics.store(cancellation, 0, 1);
             if (repatchTimer) clearTimeout(repatchTimer);
             repatchTimer = null;
         }),
@@ -1677,8 +1801,13 @@ function activate(context) {
 }
 
 function deactivate() {
+    lifecycleGeneration++;
+    for (const cancel of pendingCycles) cancel();
+    for (const cancellation of pendingWorkers) Atomics.store(cancellation, 0, 1);
+    cycleInFlight = null;
+    patchedSignature = null;
     disposed = true;
-    for (const watch of assetWatchers.values()) watch.watcher.close();
+    for (const watch of assetWatchers.values()) for (const watcher of watch.watchers) watcher.close();
     assetWatchers.clear();
     const pending = workspaceTabs?.dispose();
     workspaceTabs = null;

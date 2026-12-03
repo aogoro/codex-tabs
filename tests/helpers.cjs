@@ -45,7 +45,8 @@ const documentTitle = 'function byRoute(props){let loc=read(routeAtom),name=look
 function load(vscode = {}, extras = {}) {
     // Never consult the developer's Cursor registry from a test VM.
     const targets = { ...localRequire('./lib/targets'), findCodexExtDir: registeredDir => registeredDir || null };
-    const context = vm.createContext({ module: { exports: {} }, require: Object.assign(id => id === 'vscode' ? vscode : id === './lib/targets' ? targets : localRequire(id), { resolve: localRequire.resolve }), console, setTimeout, clearTimeout, process, ...extras });
+    const { requireOverrides = {}, ...globals } = extras;
+    const context = vm.createContext({ module: { exports: {} }, __dirname: root, require: Object.assign(id => Object.hasOwn(requireOverrides, id) ? requireOverrides[id] : id === 'vscode' ? vscode : id === './lib/targets' ? targets : localRequire(id), { resolve: localRequire.resolve }), console, setTimeout, clearTimeout, setImmediate, process, ...globals });
     vm.runInContext(fs.readFileSync(source, 'utf8') + '\nmodule.exports.helpers={patchRouteHome,patchTabTitles,patchHistoryNavigation,applyPatchSpec,discoverHost,findBraceSpanEnd,findFunctionSpan,openCodexTab,makeCodexNewTabUri,addToThreadKeepExplorer,reloadRequired,registeredCodexDir,maybeRepatch};', context, { filename: source });
     return { api: context.module.exports, context };
 }

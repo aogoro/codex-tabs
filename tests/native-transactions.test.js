@@ -232,24 +232,39 @@ test('same registered installation through a symlink does not require a reload',
 });
 
 function commandHarness(t, f) {
-    const timers = [], calls = [], errors = [];
+    const timers = [], calls = [], errors = [], workers = [];
+    // Existing owned state keeps directory identity stable during patching.
+    // Watch notifications are tested separately in startup-worker.test.js.
+    const state = path.join(f.dir, '.codex-tabs');
+    if (!fs.existsSync(state)) {
+        fs.mkdirSync(state);
+        fs.writeFileSync(path.join(state, 'owner.json'), JSON.stringify({ owner: 'codex-tabs', version: 2 }));
+    }
+    const { Worker } = require('node:worker_threads');
+    class TrackingWorker extends Worker {
+        constructor(...args) { super(...args); workers.push(this); }
+    }
+    const watch = () => {
+        const watcher = new (require('node:events').EventEmitter)();
+        watcher.close = () => {};
+        return watcher;
+    };
     const vscode = {
         Uri: { file: p => h.uri(p) }, ViewColumn: { Active: -1 },
         extensions: { getExtension: () => ({ extensionPath: f.dir, packageJSON: { version: 'test-1' } }) },
         commands: { executeCommand: async (...args) => calls.push(args) },
         window: { activeTextEditor: { viewColumn: 3 }, showWarningMessage: async () => 'Открыть как есть', showInformationMessage: async () => undefined, showErrorMessage: message => errors.push(message) },
     };
-    const loaded = h.load(vscode, { setTimeout: (callback, ms) => { const timer = { callback, ms }; timers.push(timer); return timer; }, clearTimeout: () => {} });
+    const loaded = h.load(vscode, { requireOverrides: { 'node:worker_threads': { Worker: TrackingWorker }, fs: { ...fs, watch } }, setTimeout: (callback, ms) => { const timer = { callback, ms }; timers.push(timer); return timer; }, clearTimeout: () => {} });
     t.after(() => loaded.api.deactivate());
-    return { ...loaded, timers, calls, errors };
+    return { ...loaded, timers, calls, errors, workers };
 }
 
 test('an early hotkey waits for patching and opens unique native non-preview home documents', async t => {
     const f = installation(t), harness = commandHarness(t, f);
     const opening = harness.api.helpers.openCodexTab();
     assert.equal(harness.calls.length, 0);
-    assert.equal(harness.timers[0].ms, 1500);
-    harness.timers.shift().callback();
+    assert.equal(harness.workers.length, 1, 'the early hotkey must wait for background verification');
     await opening;
     await harness.api.helpers.openCodexTab(2);
     assert.equal(harness.calls.length, 2);
@@ -271,16 +286,13 @@ test('a failed early patch opens nothing and a later hotkey retries successfully
     const f = installation(t, h.host.replace('onRawNotification:', 'unknownNotification:'));
     const harness = commandHarness(t, f);
     const opening = harness.api.helpers.openCodexTab();
-    harness.timers.shift().callback();
     await opening;
     assert.equal(harness.calls.length, 0);
     assert.equal(harness.errors.length, 1);
     assert.equal(harness.timers[0].ms, 3000);
     fs.writeFileSync(path.join(f.dir, 'out/extension.js'), h.host);
     const retry = harness.api.helpers.openCodexTab();
-    const settle = harness.timers.find(timer => timer.ms === 1500);
-    assert.ok(settle);
-    settle.callback();
+    assert.equal(harness.workers.length, 2, 'the failed verification must be retried in a new worker');
     await retry;
     assert.equal(harness.calls.length, 1);
     assert.equal(harness.calls[0][0], 'vscode.openWith');
@@ -669,7 +681,6 @@ test('the hotkey opens a titled panel when the running host already has the patc
     fs.utimesSync(path.join(f.dir, 'out/extension.js'), new Date(0), new Date(0));
     const harness = commandHarness(t, f);
     const ready = harness.api.helpers.openCodexTab(2);
-    harness.timers.shift().callback();
     await ready;
     assert.equal(harness.calls[0][0], 'codexTabs.openDocument');
     assert.equal(harness.calls[0][2].viewColumn, 2);
@@ -905,6 +916,39 @@ test('a failed asset watcher is replaced on the next stability check', t => {
     const after = read(f.dir);
     assert.ok(after && before && before !== after);
     assert.equal(watchers[0].closed, true);
-    assert.equal(watchers.length, 2);
+    assert.equal(watchers[1].closed, true);
+    assert.equal(watchers.length, 4);
     assert.equal(read(f.dir), after);
+});
+
+test('asset inventory refuses a JavaScript symlink without inspecting its destination', t => {
+    const f = installation(t), outside = installation(t);
+    const target = path.join(outside.dir, 'out/extension.js');
+    const alias = path.join(f.dir, 'webview/assets/linked.js');
+    fs.symlinkSync(target, alias);
+    const read = fs.readFileSync, stat = fs.statSync;
+    const inspected = [];
+    t.mock.method(fs, 'readFileSync', (file, ...args) => {
+        if (file === alias || file === target) inspected.push(file);
+        return read(file, ...args);
+    });
+    t.mock.method(fs, 'statSync', (file, ...args) => {
+        if (file === alias || file === target) inspected.push(file);
+        return stat(file, ...args);
+    });
+    assert.throws(() => engine.assetInventory(f.dir), /Symlinks are forbidden/);
+    assert.deepEqual(inspected, []);
+    assert.equal(fs.readlinkSync(alias), target);
+});
+
+test('asset inventory observes an in-place edit even when size and mtime are restored', t => {
+    const f = installation(t), file = path.join(f.dir, 'webview/assets/unrelated.js');
+    fs.writeFileSync(file, '// initial');
+    const initial = fs.statSync(file);
+    const before = engine.assetInventory(f.dir);
+    fs.writeFileSync(file, '// changed');
+    fs.utimesSync(file, initial.atime, initial.mtime);
+    const after = engine.assetInventory(f.dir);
+    assert.equal(fs.statSync(file).ino, initial.ino);
+    assert.notDeepEqual(after, before);
 });
