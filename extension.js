@@ -1276,9 +1276,9 @@ function patchScopedSelection(extensionPath, report) {
 
 // --- Main ---
 
-function registeredCodexDir() {
+function registeredCodexDir(onRegistered) {
     const extension = vscode && vscode.extensions.getExtension(CODEX_EXT_ID);
-    return targets.findCodexExtDir(extension && extension.extensionPath);
+    return targets.findCodexExtDir(extension && extension.extensionPath, undefined, onRegistered);
 }
 
 function buildPatches(codexDir, io, report) {
@@ -1378,13 +1378,13 @@ function planPatches(codexDir = registeredCodexDir()) {
     return report;
 }
 
-function patchCodex(codexDir = registeredCodexDir(), { dryRun = false } = {}) {
+function patchCodex(codexDir = registeredCodexDir(), { dryRun = false, beforeWrite } = {}) {
     patchEngine.assertFresh(loadedPatchFingerprint);
     if (!codexDir) throw new Error('Registered OpenAI Codex extension not found');
-    if (!dryRun) patchEngine.recoverPending(codexDir);
+    if (!dryRun) patchEngine.recoverPending(codexDir, { beforeWrite });
     const report = planPatches(codexDir);
     if (dryRun || report.fastPath || (!report.patched && !report.plan.adoptLegacy && !report.plan.refreshCache)) return report;
-    return patchEngine.commitPlan(report.plan.codexDir, report, report.plan.originals, report.plan.observations);
+    return patchEngine.commitPlan(report.plan.codexDir, report, report.plan.originals, report.plan.observations, { beforeWrite });
 }
 
 // --- Activation ---
@@ -1397,6 +1397,7 @@ let verifiedFiles = [];
 let lifecycleGeneration = 0;
 let registryGeneration = 0;
 const pendingCycles = new Set();
+const pendingWorkers = new Set();
 let retryCount = 0;
 let disposed = false;
 let repatchTimer = null;
@@ -1565,16 +1566,21 @@ function installationSignature(codexDir, files = verifiedFiles) {
     } catch (_) { return null; }
 }
 
-function startPatchWorker(codexDir, revalidate = false) {
+function startPatchWorker(codexDir, revalidate = false, runtimeGuard) {
     return new Promise((resolve, reject) => {
         const { Worker } = require('node:worker_threads');
-        const worker = new Worker(path.join(__dirname, 'lib', 'patch-worker.js'), {
-            workerData: { codexDir, fingerprint: loadedPatchFingerprint, revalidate },
+        const cancellation = new Int32Array(new SharedArrayBuffer(4));
+        pendingWorkers.add(cancellation);
+        let worker;
+        try { worker = new Worker(path.join(__dirname, 'lib', 'patch-worker.js'), {
+            workerData: { codexDir, fingerprint: loadedPatchFingerprint, revalidate, runtimeGuard, cancellation: cancellation.buffer },
         });
+        } catch (error) { pendingWorkers.delete(cancellation); reject(error); return; }
         let result;
         worker.on('message', message => { result = message; });
         worker.on('error', reject);
         worker.on('exit', code => {
+            pendingWorkers.delete(cancellation);
             if (code !== 0) reject(new Error('Codex patch worker exited with code ' + code));
             else if (!result) reject(new Error('Codex patch worker returned no verification result'));
             else resolve(result);
@@ -1610,9 +1616,14 @@ function resumeWorkspaceRecovery() {
 function maybeRepatch() {
     if (disposed) return Promise.resolve(false);
     if (cycleInFlight) return cycleInFlight;
-    const codexDir = registeredCodexDir();
+    let runtimeGuard;
+    let selectionError;
+    const codexDir = registeredCodexDir(selected => {
+        try { runtimeGuard = require('./lib/registry').runtimeGuard(selected, __dirname, loadedPatchFingerprint); }
+        catch (error) { selectionError = error; }
+    });
     const signature = codexDir && installationSignature(codexDir);
-    if (codexDir && signature && codexDir === patchedDir && signature === patchedSignature) {
+    if (!selectionError && codexDir && signature && codexDir === patchedDir && signature === patchedSignature) {
         resumeWorkspaceRecovery();
         return Promise.resolve(true);
     }
@@ -1623,12 +1634,13 @@ function maybeRepatch() {
     const cycle = (async () => {
         try {
             if (!codexDir) throw new Error('Registered OpenAI Codex extension not found');
+            if (selectionError) throw selectionError;
             if (implementationMetadata() !== loadedImplementationMetadata) throw new Error('Codex Tabs implementation changed on disk; reload the extension before patching');
             for (let attempt = 0; attempt < 2; attempt++) {
                 installationSignature(codexDir);
                 const watch = assetWatchers.get(codexDir);
                 const watchGeneration = watch?.generation;
-                const result = await Promise.race([startPatchWorker(codexDir, attempt > 0), new Promise(resolve => {
+                const result = await Promise.race([startPatchWorker(codexDir, attempt > 0, runtimeGuard), new Promise(resolve => {
                     cancel = () => resolve(null);
                     pendingCycles.add(cancel);
                 })]);
@@ -1681,6 +1693,7 @@ function maybeRepatch() {
 function activate(context) {
     lifecycleGeneration++;
     for (const cancel of pendingCycles) cancel();
+    for (const cancellation of pendingWorkers) Atomics.store(cancellation, 0, 1);
     cycleInFlight = null;
     patchedSignature = null;
     disposed = false;
@@ -1776,6 +1789,7 @@ function activate(context) {
             if (!current()) return;
             disposed = true;
             for (const cancel of pendingCycles) cancel();
+            for (const cancellation of pendingWorkers) Atomics.store(cancellation, 0, 1);
             if (repatchTimer) clearTimeout(repatchTimer);
             repatchTimer = null;
         }),
@@ -1787,6 +1801,7 @@ function activate(context) {
 function deactivate() {
     lifecycleGeneration++;
     for (const cancel of pendingCycles) cancel();
+    for (const cancellation of pendingWorkers) Atomics.store(cancellation, 0, 1);
     cycleInFlight = null;
     patchedSignature = null;
     disposed = true;
