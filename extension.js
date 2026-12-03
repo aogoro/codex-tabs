@@ -1566,14 +1566,14 @@ function installationSignature(codexDir, files = verifiedFiles) {
     } catch (_) { return null; }
 }
 
-function startPatchWorker(codexDir, revalidate = false, runtimeGuard) {
+function startPatchWorker(codexDir, revalidate = false, runtimeGuard, readOnly = false) {
     return new Promise((resolve, reject) => {
         const { Worker } = require('node:worker_threads');
         const cancellation = new Int32Array(new SharedArrayBuffer(4));
         pendingWorkers.add(cancellation);
         let worker;
         try { worker = new Worker(path.join(__dirname, 'lib', 'patch-worker.js'), {
-            workerData: { codexDir, fingerprint: loadedPatchFingerprint, revalidate, runtimeGuard, cancellation: cancellation.buffer },
+            workerData: { codexDir, fingerprint: loadedPatchFingerprint, revalidate, runtimeGuard, readOnly, cancellation: cancellation.buffer },
         });
         } catch (error) { pendingWorkers.delete(cancellation); reject(error); return; }
         let result;
@@ -1617,8 +1617,10 @@ function maybeRepatch() {
     if (disposed) return Promise.resolve(false);
     if (cycleInFlight) return cycleInFlight;
     let runtimeGuard;
+    let readOnly = false;
     let selectionError;
     const codexDir = registeredCodexDir(selected => {
+        if (!selected) { readOnly = true; return; }
         try { runtimeGuard = require('./lib/registry').runtimeGuard(selected, __dirname, loadedPatchFingerprint); }
         catch (error) { selectionError = error; }
     });
@@ -1640,7 +1642,7 @@ function maybeRepatch() {
                 installationSignature(codexDir);
                 const watch = assetWatchers.get(codexDir);
                 const watchGeneration = watch?.generation;
-                const result = await Promise.race([startPatchWorker(codexDir, attempt > 0, runtimeGuard), new Promise(resolve => {
+                const result = await Promise.race([startPatchWorker(codexDir, attempt > 0, runtimeGuard, readOnly), new Promise(resolve => {
                     cancel = () => resolve(null);
                     pendingCycles.add(cancel);
                 })]);
