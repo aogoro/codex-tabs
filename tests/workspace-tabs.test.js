@@ -793,3 +793,34 @@ test('title updates never materialize Cursor group tabs', async t => {
     for (const tab of tabs) { tab.label = 'new'; current.event({ changed: [tab] }); }
     assert.equal(reads, before, 'a label event must not map the complete native tab model');
 });
+
+test('individual failed documents retry automatically while successful documents remain unique', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const a = owned('auto-a'), b = owned('auto-b'), attempts = [];
+    let failed = false, current;
+    current = processFixture(t, state({ [WORKSPACE_TABS_KEY]: snapshot([[a, 1], [b, 1]]) }), [], {
+        openPanel: async (uri, options) => {
+            attempts.push(uri.toString());
+            if (uri.toString() === b.toString() && !failed) { failed = true; throw new Error('transient'); }
+            return current.vscode.commands.executeCommand(OPEN_PANEL, uri, options);
+        },
+    });
+    await current.controller.ready;
+    t.mock.timers.tick(1000);
+    await new Promise(setImmediate);
+    assert.deepEqual(attempts, [a, b, b].map(uri => uri.toString()));
+    assert.deepEqual(current.calls.map(call => call[1].toString()), [a, b].map(uri => uri.toString()));
+});
+
+test('legacy migration resolves the live identity after a Cursor full model rebuild', async t => {
+    const uri = owned('rebuilt-legacy');
+    const current = processFixture(t, state(), [{ viewColumn: 1, tabs: [tab(uri, 'chatgpt.conversationEditor')] }], { delayVisible: true });
+    await current.controller.ready;
+    const legacy = tab(uri, 'chatgpt.conversationEditor'), replacement = tab(uri);
+    const group = { viewColumn: 1, tabs: [legacy, replacement] };
+    current.vscode.window.tabGroups.all.splice(0, 1, group);
+    current.groupEvent({ changed: [group] });
+    current.event({ opened: [replacement] });
+    await new Promise(setImmediate);
+    assert.deepEqual(group.tabs, [replacement]);
+});
