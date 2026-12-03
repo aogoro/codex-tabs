@@ -15,6 +15,7 @@ const targets = require('./lib/targets');
 const { createWorkspaceTabs, WORKSPACE_TABS_KEY, OPEN_PANEL, PANEL_PREFIX, validEntries, isOwnedUri } = require('./lib/workspace-tabs');
 
 const draftIdentity = require('./lib/draft-identity');
+const { createDraftCommands } = require('./lib/draft-commands');
 const { createPanelSlots } = require('./lib/panel-slots');
 
 const CODEX_EXT_ID = 'openai.chatgpt';
@@ -145,7 +146,7 @@ function codexTabsMethods(ids) {
         let existing = this.codexTabsDocuments.get(uriKey);
         if (revivedPanel && existing && existing.panel !== revivedPanel && !existing.closed) {
             if (existing.initialized) { revivedPanel.dispose(); return true; }
-            // Prefer the workbench's restored input and position over a racing
+            // Prefer the restored workbench input and its position over a racing
             // fallback placeholder. The active renderer, if any, always wins.
             existing.panel.dispose();
             existing = undefined;
@@ -229,6 +230,9 @@ function codexTabsMethods(ids) {
             }, 100);
         };
         const opening = (async()=>{
+            if (options?.recoverDraft === true) {
+                await this.globalState.update("codex-tabs.route.v2:" + uriKey, {path:"/Codex"});
+            }
             if (options?.importNativeNew === true && uri.query.startsWith("codexOpen=import-")) {
                 const key = "codex-tabs.route.v2:" + uriKey;
                 if (await this.globalState.getStored(key) == null) {
@@ -1095,6 +1099,7 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                     ['codexTabs.openDocument', '(uri,options)', 'codexTabsOpenDocument(uri,options)'],
                     ['codexTabs.registerDocuments', '(entries)', 'codexTabsRegisterDocuments(entries)'],
                     ['codexTabs.revealDocument', '(uri,options)', 'codexTabsRevealDocument(uri,options)'],
+                    ['codexTabs.drafts', '(options)', 'codexTabsManageDrafts(options)'],
                     ['codexTabs.confirmClosed', '(uri)', 'codexTabsConfirmClosed(uri)'],
                 ].map(([name, args, call]) => `${match[1]}.commands.registerCommand(${JSON.stringify(name)},${args}=>${match[3]}.${call})`).join(',');
                 return replaceLiteral(content, match[0], `(${match[3]}.subscriptions.push(${command}),${match[0]})`);
@@ -1351,7 +1356,26 @@ let disposed = false;
 let repatchTimer = null;
 let workspaceTabs = null;
 let prepareWorkspaceDocuments = null;
-const executeOpenPanel = (uri, options) => vscode.commands.executeCommand(OPEN_PANEL, uri, options);
+let draftCommands;
+async function executeOpenPanel(uri, options) {
+    const drafts = draftCommands;
+    if (drafts) await drafts.opened(uri, options?.recoverDraft === true);
+    try {
+        const opened = await vscode.commands.executeCommand(OPEN_PANEL, uri, options);
+        if (!opened && drafts) await drafts.closed(uri);
+        return opened;
+    } catch (error) {
+        if (drafts) await drafts.closed(uri);
+        throw error;
+    }
+}
+async function runDraftCommand(action) {
+    if (!draftCommands || !(await maybeRepatch())) return;
+    const dir = registeredCodexDir();
+    const pending = reloadRequired(dir, dir && targets.readCodexVersion(dir));
+    if (pending) { await offerReload(pending.message, 'warning'); return; }
+    if (await prepareWorkspaceDocuments()) await draftCommands[action]();
+}
 let panelSlots = createPanelSlots(executeOpenPanel);
 
 function workspaceTabsSeed(context) {
@@ -1550,6 +1574,7 @@ function activate(context) {
     if (context.workspaceState && vscode.window.tabGroups) {
         workspaceTabs?.dispose();
         panelSlots = createPanelSlots(executeOpenPanel);
+        draftCommands = createDraftCommands(vscode, context, panelSlots.open);
         const initialState = workspaceTabsSeed(context);
         const savedEntries = validEntries(vscode, context.workspaceState.get(WORKSPACE_TABS_KEY) ?? initialState);
         let registration;
@@ -1565,10 +1590,12 @@ function activate(context) {
                 if (!isOwnedUri(vscode.Uri.parse(uri))) continue;
                 bindings.set(type, {uri, slot:Number(type.slice((PANEL_PREFIX + 'slot-').length))});
             }
-            if (!bindings.size) return Promise.resolve(true);
+
             const signature = JSON.stringify([...bindings.values()]);
             if (signature === registeredSignature) return Promise.resolve(true);
-            registration = Promise.resolve(vscode.commands.executeCommand('codexTabs.registerDocuments', [...bindings.values()]))
+            const documents = [...bindings.values()];
+            registration = draftCommands.configure(documents.map(entry => vscode.Uri.parse(entry.uri)))
+                .then(() => !documents.length || vscode.commands.executeCommand('codexTabs.registerDocuments', documents))
                 .then(result => { if (result === true) registeredSignature = signature; return result === true; })
                 .finally(() => { registration = undefined; });
             return registration;
@@ -1589,6 +1616,7 @@ function activate(context) {
             openPanel: panelSlots.open,
             releaseSlot: panelSlots.release,
             revealPanel: (uri, options) => vscode.commands.executeCommand('codexTabs.revealDocument', uri, options),
+            onClosed: uri => draftCommands?.closed(uri),
             confirmClosed: uri => vscode.commands.executeCommand('codexTabs.confirmClosed', uri),
             async beforeRestore() {
                 if (!(await maybeRepatch())) return false;
@@ -1602,6 +1630,8 @@ function activate(context) {
     }
     context.subscriptions.push(
         vscode.commands.registerCommand('codexNewTab.home', openCodexTab),
+        vscode.commands.registerCommand('codexNewTab.reopenDraft', () => runDraftCommand('reopen')),
+        vscode.commands.registerCommand('codexNewTab.deleteDraft', () => runDraftCommand('remove')),
         vscode.commands.registerCommand('codexNewTab.addToThread', addToThreadKeepExplorer),
     );
 
@@ -1641,6 +1671,7 @@ function deactivate() {
     const pending = workspaceTabs?.dispose();
     workspaceTabs = null;
     prepareWorkspaceDocuments = null;
+    draftCommands = null;
     if (repatchTimer) clearTimeout(repatchTimer);
     repatchTimer = null;
     return pending;

@@ -61,6 +61,7 @@ function processFixture(t, workspaceState, groups = [], options = {}) {
     const vscode = {
         Uri: { parse: text => { metrics.parses++; return parseUri(text); } }, ViewColumn: { Active: -1 }, window: { tabGroups },
         commands: { executeCommand: async (...args) => {
+            if (args[0] === 'codexTabs.drafts') return [];
             if (args[0] === 'codexTabs.registerDocuments' || args[0] === 'codexTabs.revealDocument') return true;
             calls.push(args);
             if (failing) throw new Error('injected openWith failure');
