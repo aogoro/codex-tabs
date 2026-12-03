@@ -73,13 +73,14 @@ function processFixture(t, workspaceState, groups = [], options = {}) {
                 options.slotTypes.set(type, uri.toString());
             }
             const opened = { input: { viewType: 'mainThreadWebview-' + type }, group };
+            if (options.realTabs) opened.isActive = false;
             group.tabs.push(opened);
             for (const listener of tabListeners) listener({ opened: [opened], closed: [], changed: [] });
             return true;
         } },
     };
     const controller = createWorkspaceTabs(vscode, workspaceState, { initialState: options.initialState, onError: error => errors.push(error), closeDelayMs: 1500, beforeRestore: options.beforeRestore,
-        slotTypes: options.slotTypes, openPanel: options.openPanel, releaseSlot: options.releaseSlot });
+        slotTypes: options.slotTypes, openPanel: options.openPanel, releaseSlot: options.releaseSlot, revealPanel: options.revealPanel });
     t.after(() => controller.dispose());
     return {
         controller, calls, errors, vscode, metrics,
@@ -176,15 +177,13 @@ for (const closeAll of [false, true]) {
     });
 }
 
-test('teardown close events followed by disposal preserve the last durable snapshot', async t => {
+test('host teardown with open editors preserves the last durable snapshot', async t => {
     const a = owned('a'), b = owned('b'), workspace = state();
     const groups = [{ viewColumn: 2, tabs: [tab(a), tab(b)] }];
     const first = processFixture(t, workspace, groups);
     await first.controller.ready;
     await first.controller.flush();
-    const closed = groups[0].tabs.splice(0);
-    first.event({ closed });
-    first.groupEvent({ closed: groups.slice() });
+    // Extension-host teardown disposes webviews, not workbench editors.
     first.controller.dispose();
     const second = processFixture(t, workspace);
     await second.controller.ready;
@@ -611,7 +610,7 @@ test('slot reuse identifies a close by the original tab and releases only confir
     group.tabs = [replacement];
     current.event({ opened: [replacement] });
     await current.controller.flush();
-    assert.deepEqual(released, [a.toString()]);
+    assert.deepEqual(released, [a.toString(), b.toString()]);
     assert.equal(workspace.get(WORKSPACE_TABS_KEY).tabs[0].viewColumn, 3);
 });
 
@@ -625,7 +624,7 @@ test('migration waits for the matching bound slot and preserves focus through th
         openPanel: async (...args) => { calls.push(args); return true; } });
     await current.controller.ready;
     assert.equal(calls[0][0].toString(), uri.toString());
-    assert.deepEqual(calls[0][1], { restore: true, importNativeNew: false, viewColumn: 2, preserveFocus: false });
+    assert.deepEqual(calls[0][1], { restore: true, importNativeNew: false, viewColumn: 2, preserveFocus: false, index: 0 });
     const type = PANEL_PREFIX + 'slot-1';
     slotTypes.set(type, wrong.toString());
     const unrelated = { input: { viewType: 'mainThreadWebview-' + type }, group };
@@ -692,29 +691,94 @@ test('foreign file closes do not schedule delayed workspace scans', async t => {
     assert.equal(workspace.updates.length, updates);
 });
 
-test('close deadlines settle during sustained events while recent closes retain their grace', async t => {
-    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
-    const a = owned('deadline-a'), b = owned('deadline-b'), survivor = owned('deadline-survivor');
-    const group = { viewColumn: 1, tabs: [tab(a), tab(b), tab(survivor)] }, released = [];
-    const current = processFixture(t, state(), [group], { releaseSlot: key => released.push(key) });
+test('workbench close is queued durably before immediate host teardown', async t => {
+    const a = owned('closed'), b = owned('retained'), workspace = state();
+    const group = { viewColumn: 1, tabs: [tab(a), tab(b)] };
+    const first = processFixture(t, workspace, [group]);
+    await first.controller.ready;
+    first.event({ closed: group.tabs.splice(0, 1) });
+    const ending = first.controller.dispose();
+    // Restart before the asynchronous Memento write completes.
+    const next = processFixture(t, workspace);
+    await ending;
+    await next.controller.ready;
+    assert.deepEqual(next.calls.map(call => call[1].toString()), [b.toString()]);
+});
+
+test('Cursor full model replacements retain only live identities and manual tab order', async t => {
+    const uris = Array.from({ length: 10 }, (_, i) => owned('model-' + i)), workspace = state();
+    const current = processFixture(t, workspace, [{ viewColumn: 1, tabs: uris.map(uri => tab(uri)) }]);
     await current.controller.ready;
-    current.event({ closed: group.tabs.splice(0, 1) });
-    t.mock.timers.tick(1000);
-    current.event({ closed: group.tabs.splice(0, 1) });
-    for (let i = 0; i < 4; i++) {
-        current.event({ changed: [group.tabs[0]] });
-        t.mock.timers.tick(100);
+    for (let i = 0; i < 50; i++) {
+        const groups = [{ viewColumn: 1, tabs: uris.map(uri => tab(uri)) }];
+        current.vscode.window.tabGroups.all = groups;
+        current.groupEvent({ changed: groups });
     }
-    assert.deepEqual(released, []);
+    const group = current.vscode.window.tabGroups.all[0];
+    group.tabs = [...group.tabs].reverse();
     current.event({ changed: [group.tabs[0]] });
-    t.mock.timers.tick(100);
-    assert.deepEqual(released, [a.toString()]);
-    for (let i = 0; i < 9; i++) {
-        current.event({ changed: [group.tabs[0]] });
-        t.mock.timers.tick(100);
+    await current.controller.flush();
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY).tabs.map(entry => entry.uri), uris.map(uri => uri.toString()).reverse());
+    const closed = group.tabs.splice(0, 1);
+    current.event({ closed });
+    await current.controller.dispose();
+    const next = processFixture(t, workspace);
+    await next.controller.ready;
+    assert.deepEqual(next.calls.map(call => call[1].toString()), uris.map(uri => uri.toString()).reverse().slice(1));
+});
+
+test('retry after a repaired gate and transient open failure never duplicates successful documents', async t => {
+    const a = owned('retry-a'), b = owned('retry-b');
+    let permitted = false;
+    const workspace = state({ [WORKSPACE_TABS_KEY]: snapshot([[a, 1], [b, 1]]) });
+    const current = processFixture(t, workspace, [], { beforeRestore: () => permitted });
+    await current.controller.ready;
+    assert.equal(current.calls.length, 0);
+    permitted = true;
+    current.setFailing(true);
+    await current.controller.retryRestore();
+    current.setFailing(false);
+    await Promise.all([current.controller.retryRestore(), current.controller.retryRestore()]);
+    await current.controller.retryRestore();
+    assert.deepEqual(current.calls.map(call => call[1].toString()), [a, b, a, b].map(uri => uri.toString()));
+    assert.ok(current.calls.every(call => call[2].preserveFocus));
+});
+
+test('a successful delayed open is not duplicated by another restore attempt', async t => {
+    const uri = owned('delayed-retry'), workspace = state({ [WORKSPACE_TABS_KEY]: snapshot([[uri, 1]]) });
+    const current = processFixture(t, workspace, [], { delayVisible: true });
+    await current.controller.ready;
+    await current.controller.retryRestore();
+    assert.equal(current.calls.length, 1);
+});
+
+test('real boolean tab metadata restores linearly and selects only a fallback reopened tab', async t => {
+    const count = 128, uris = Array.from({ length: count }, (_, i) => owned('boolean-' + i));
+    const saved = snapshot(uris.map(uri => [uri, 1]));
+    saved.tabs[0].active = true;
+    const reveals = [];
+    const current = processFixture(t, state({ [WORKSPACE_TABS_KEY]: saved }), [], {
+        realTabs: true, revealPanel: async (...args) => reveals.push(args),
+    });
+    await current.controller.ready;
+    assert.ok(current.metrics.parses <= count * 4);
+    assert.deepEqual(reveals.map(call => call[0].toString()), [uris[0].toString()]);
+    assert.deepEqual(reveals[0][1], { viewColumn: 1, preserveFocus: true });
+    const parses = current.metrics.parses;
+    const group = current.vscode.window.tabGroups.all[0];
+    for (const tab of group.tabs) current.event({ changed: [tab] });
+    assert.ok(current.metrics.parses - parses <= count);
+});
+
+test('native restored selection and an active foreign editor prevent fallback reveal', async t => {
+    const uri = owned('selected'), saved = snapshot([[uri, 1]]);
+    saved.tabs[0].active = true;
+    for (const present of [true, false]) {
+        const existing = present ? tab(uri) : { input: { uri: h.uri('/file').with({ scheme: 'file' }) } };
+        existing.isActive = true;
+        const current = processFixture(t, state({ [WORKSPACE_TABS_KEY]: saved }), [{ viewColumn: 1, tabs: [existing] }], {
+            realTabs: true, revealPanel: () => assert.fail('keep the workbench selection'),
+        });
+        await current.controller.ready;
     }
-    assert.deepEqual(released, [a.toString()]);
-    current.event({ changed: [group.tabs[0]] });
-    t.mock.timers.tick(100);
-    assert.deepEqual(released, [a.toString(), b.toString()]);
 });
