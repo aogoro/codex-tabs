@@ -18,8 +18,8 @@ function installation(t, host = h.host) {
     const files = {
         'package.json': JSON.stringify({ version: 'test-1' }),
         'out/extension.js': host,
-        'webview/assets/route-scope-a.js': h.route,
-        'webview/assets/app-main-a.js': h.table,
+        'webview/assets/route-scope-a.js': h.nativeRoute,
+        'webview/assets/app-main-a.js': h.nativeTable,
         'webview/assets/document-title-a.js': h.documentTitle,
         'webview/assets/use-navigate-to-local-conversation-a.js': h.hook,
     };

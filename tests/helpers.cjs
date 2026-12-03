@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
+const { COMPOSER_KEY_FIXTURE, CHATGPT_HOME_KEY_FIXTURE } = require('./draft-fixtures.cjs');
 const root = path.resolve(__dirname, '..');
 const source = path.join(root, 'extension.js');
 const localRequire = createRequire(source);
@@ -23,6 +24,8 @@ const host = 'const scheme="openai-codex",auth="route",fallback="Codex";'
     + 'async resolveCustomEditor(e,r,n){let i=parse(e.uri);if(!i)return;this.editorPanels.set(r,{initialRoute:i.path});let a=null,c=i.conversationId;if(c!=null)try{let{summary:s}=await this.codexMcpConnection.getConversationSummary(c);let l=s.preview;r.title=title(l)}catch{}a!=null&&this.registerOnDidDisposeForWebviewPanel(r,a),this.initializeWebview(r),i.conversationId&&(async()=>{await this.previewLoader.fetchConversationPreviews()})()}'
     + 'registerOnDidDisposeForWebviewPanel(p,id=null){this.subscriptions.push(p.onDidDispose(()=>{let w=this.getWebviewForPanel(p);this.clearPendingRequestsForWebview(w),w&&(this.disposeClientCoordinationForWebview(w),this.workerBusMessageHandler.unregisterWebview(w)),this.removePanel(p),id&&this.chatSessionItemProvider?.clearPendingConversation(id)}))}'
     + 'async initializeWebview(w,role,closed){let timeout=this.rendererTimer,a=w.onDidReceiveMessage(()=>{});this.subscriptions.push(a,closed(()=>{timeout.dispose(),this.chunkedMessageSender.dispose(w)}))}'
+    + 'findPanelByWebview(w){for(const p of this.editorPanels.keys())if(p.webview===w)return p}'
+    + 'initialRouteMetaTag(p){let route=this.editorPanels.get(p)?.initialRoute??null;return route?`<meta name="initial-route" content="${route}">`:null}'
     + 'async handleMessage(view,msg){switch(msg.type){case"navigate-in-new-editor-tab":{this.stock(msg);break}case"inbox-item-set-read-state":break}}'
     + 'createClientCoordinationSession(e){let{sessionId:s}=this.registerAppHostSessionForWebview(e);this.coordinationViews.set(e,s);let a=!1;return{sessionId:s}}disposeClientCoordinationForWebview(e){}'
     + 'setFocusedViewForWebview(t){if(this.sidebarView?.webview===t){this.focusedView={kind:"sidebar"};return}let r=this.findPanelByWebview(t);if(r){if(r===this.diffPanel||r===this.planSummaryPanel)return;this.focusedView={kind:"panel",panel:r}}}'
@@ -32,8 +35,8 @@ const host = 'const scheme="openai-codex",auth="route",fallback="Codex";'
     + 'async function Hqe(e,t,r){let n=t.fsPath,i={label:Wqe.basename(n),path:n,fsPath:n},s=r?{...i,startLine:r.startLine,endLine:r.endLine}:i;await Is(),e.addContextFile(s)}';
 const threadRoute = 'function conv(x){return x}function thread(x,h,p,q){return{conversationId:conv(x),hostId:h,pathname:p,projectContext:null,routeKind:`local-thread`,routeTemplate:p,search:q}}';
 const activeRouter = 'function ActiveRouter(){let location=useLocation();(0,R.useEffectEvent)(()=>{});new URLSearchParams(location.search).get(`hostId`);(0,R.useEffect)(()=>{},[]);Eg(`navigate-to-route`,callback)}';
-const route = 'const scope=atom(`RouteScope`,{key:1});function route(p){if(p===`/`||p===`/hotkey-window`)return{routeKind:`home`};return{routeKind:`other`}}' + threadRoute + activeRouter;
-const table = 'const table=[(0,R.jsx)(X,{path:`/`}),(0,R.jsx)(X,{path:`/projects`}),(0,R.jsx)(X,{path:`/extension/panel/new`})];';
+const route = 'const scope=atom(`RouteScope`,{key:1});function route(p){if(p===`/`||p===`/hotkey-window`)return{routeKind:`home`};return{routeKind:`other`}}' + threadRoute + activeRouter + COMPOSER_KEY_FIXTURE;
+const table = 'const table=[(0,R.jsx)(X,{path:`/`}),(0,R.jsx)(X,{path:`/projects`}),(0,R.jsx)(X,{path:`/extension/panel/new`})];' + CHATGPT_HOME_KEY_FIXTURE;
 const hook = 'import{n as init,r as bus}from"./message-bus-a.js";init();bus.dispatchMessage(`navigate-in-new-editor-tab`,{});';
 
 const documentTitle = 'function byRoute(props){let loc=read(routeAtom),name=lookup(titleAtom,`${loc.value.pathname}${loc.value.search??``}`);return name}'
@@ -72,4 +75,7 @@ function runHost(code) {
     return { instance, context, calls, store, closed };
 }
 
-module.exports = { root, source, ids, parser, host, documentTitle, route, table, hook, threadRoute, activeRouter, load, uri, runHost };
+const nativeRoute = route + 'export{key as nativeKey};';
+const nativeTable = table + 'import{nativeKey as localKey}from"./route-scope-a.js";function retained(e){return e.value.kind===`local`&&e.value.conversationId!=null?localId(e.value.conversationId):localKey(e.value)}function readRetained(e){return e.get(atom(`composer-retained-documents-v1`,{}))[retained(e)]}';
+
+module.exports = { nativeRoute, nativeTable, root, source, ids, parser, host, documentTitle, route, table, hook, threadRoute, activeRouter, load, uri, runHost };

@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const targets = require('../lib/targets');
+const { draftIdentityApplied, retainedDraftLookupUsesComposerKey } = require('../lib/draft-identity');
 const { snapshot } = require('../lib/patch-engine');
 
 function locateBundles(dir) {
@@ -31,15 +32,21 @@ function checkBundles(files, wrapperPath) {
     const read = file => fs.readFileSync(file, 'utf8');
     const host = read(files.host);
     const route = read(files.route);
+    const table = read(files.table);
     const history = host.split('case"navigate-in-current-editor-tab":')[1]?.split('case"navigate-in-new-editor-tab":')[0] || '';
     const wrapper = read(wrapperPath);
     const command = wrapper.slice(wrapper.indexOf('async function openCodexTab('), wrapper.indexOf('async function addToThread'));
     return {
         separateHomeDocuments: wrapper.includes("Uri.file('/Codex')") && wrapper.includes('codexOpen=')
-            && command.includes("executeCommand(OPEN_PANEL,") && command.includes('makeCodexNewTabUri()'),
+            && wrapper.includes("executeCommand(OPEN_PANEL,") && command.includes("panelSlots.open(") && command.includes('makeCodexNewTabUri()'),
+        reusablePanels: command.includes('panelSlots.open(') && host.includes('this.codexTabsPanelTypes')
+            && host.includes('codex-tabs-bootstrap-mounted'),
+        documentDrafts: host.includes('<meta name="codex-tabs-draft-identity"')
+            && draftIdentityApplied(route, 'composer') && draftIdentityApplied(table, 'chatgpt')
+            && retainedDraftLookupUsesComposerKey(route, table, path.basename(files.route)),
         dynamicPanelLabels: host.includes('registerCommand("codexTabs.openDocument",') && host.includes('window.createWebviewPanel(type, "Codex"') && host.includes('panel.iconPath = {id:"codex-tabs-title-only"}'),
         homeRoute: targets.routeHomeKindApplied(route, read(files.predicate), path.dirname(files.route)),
-        homeRouteTable: read(files.table).includes('path:`/Codex`'),
+        homeRouteTable: table.includes('path:`/Codex`'),
         historyDispatch: /\.dispatchMessage\(`navigate-in-current-editor-tab`/.test(read(files.navigate)),
         historyInSourcePanel: history.includes('findPanelByWebview') && history.includes('sendMessageToPanel') && history.includes('codexTabsSetRoute'),
         routeBridge: route.includes('__codexTabsRouteBridgeV3') && route.includes('dispatchMessage(`codex-tabs-route-changed`'),

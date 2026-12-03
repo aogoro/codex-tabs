@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const h = require('./helpers.cjs');
-const { createWorkspaceTabs, WORKSPACE_TABS_KEY, isOwnedUri, PANEL_PREFIX, OPEN_PANEL } = require('../lib/workspace-tabs');
+const { createWorkspaceTabs, WORKSPACE_TABS_KEY, isOwnedUri, PANEL_PREFIX, OPEN_PANEL, tabUri, validEntries } = require('../lib/workspace-tabs');
 
 function state(initial = {}) {
     const values = new Map(Object.entries(initial)), updates = [];
@@ -43,6 +43,7 @@ function snapshot(tabs) { return { version: 1, tabs: tabs.map(([uri, viewColumn]
 // across restarts; tab objects, listeners and commands are never reused.
 function processFixture(t, workspaceState, groups = [], options = {}) {
     const tabListeners = new Set(), groupListeners = new Set(), calls = [], errors = [];
+    const metrics = { parses: 0 };
     const tabGroups = {
         all: groups,
         async close(closed) {
@@ -57,7 +58,7 @@ function processFixture(t, workspaceState, groups = [], options = {}) {
     };
     let failing = options.fail;
     const vscode = {
-        Uri: { parse: parseUri }, ViewColumn: { Active: -1 }, window: { tabGroups },
+        Uri: { parse: text => { metrics.parses++; return parseUri(text); } }, ViewColumn: { Active: -1 }, window: { tabGroups },
         commands: { executeCommand: async (...args) => {
             calls.push(args);
             if (failing) throw new Error('injected openWith failure');
@@ -65,16 +66,23 @@ function processFixture(t, workspaceState, groups = [], options = {}) {
             const [, uri, openOptions] = args;
             let group = tabGroups.all.find(item => item.viewColumn === openOptions.viewColumn);
             if (!group) tabGroups.all.push(group = { viewColumn: openOptions.viewColumn, tabs: [] });
-            const opened = { input: { viewType: 'mainThreadWebview-' + PANEL_PREFIX + encodeURIComponent(uri.toString()) } };
+            let type = PANEL_PREFIX + encodeURIComponent(uri.toString());
+            if (options.slotPanels) {
+                type = [...options.slotTypes].find(([, key]) => key === uri.toString())?.[0]
+                    ?? PANEL_PREFIX + 'slot-' + (options.slotTypes.size + 1);
+                options.slotTypes.set(type, uri.toString());
+            }
+            const opened = { input: { viewType: 'mainThreadWebview-' + type }, group };
             group.tabs.push(opened);
             for (const listener of tabListeners) listener({ opened: [opened], closed: [], changed: [] });
             return true;
         } },
     };
-    const controller = createWorkspaceTabs(vscode, workspaceState, { initialState: options.initialState, onError: error => errors.push(error), closeDelayMs: 1500, beforeRestore: options.beforeRestore });
+    const controller = createWorkspaceTabs(vscode, workspaceState, { initialState: options.initialState, onError: error => errors.push(error), closeDelayMs: 1500, beforeRestore: options.beforeRestore,
+        slotTypes: options.slotTypes, openPanel: options.openPanel, releaseSlot: options.releaseSlot });
     t.after(() => controller.dispose());
     return {
-        controller, calls, errors, vscode,
+        controller, calls, errors, vscode, metrics,
         setFailing: value => { failing = value; },
         event(event) { for (const listener of tabListeners) listener({ opened: [], closed: [], changed: [], ...event }); },
         groupEvent(event = {}) { for (const listener of groupListeners) listener(event); },
@@ -87,8 +95,8 @@ function nativeInstallation(t, details = false) {
     for (const [file, content] of Object.entries({
         'package.json': JSON.stringify({ version: 'test-1' }),
         'out/extension.js': h.host,
-        'webview/assets/route-scope-a.js': h.route,
-        'webview/assets/app-main-a.js': h.table,
+        'webview/assets/route-scope-a.js': h.nativeRoute,
+        'webview/assets/app-main-a.js': h.nativeTable,
         'webview/assets/document-title-a.js': h.documentTitle,
         'webview/assets/use-navigate-to-local-conversation-a.js': h.hook,
     })) {
@@ -303,11 +311,13 @@ test('malformed persisted inventory cannot cause foreign editor commands', async
 
 function nativeCloseFixture(t) {
     const host = h.runHost(nativeInstallation(t)), timers = new Map();
+    let now = 0;
+    host.context.Date = class extends Date { static now() { return now; } };
     host.context.v.Uri.parse = parseUri;
     host.context.setTimeout = (callback, ms) => { const timer = { callback, ms }; timers.set(timer, timer); return timer; };
     host.context.clearTimeout = timer => timers.delete(timer);
     host.instance.codexTabsWatchClosedTabs();
-    return { ...host, timers, close: uri => host.closed[0]({ closed: [tab(uri)] }) };
+    return { ...host, timers, advance: ms => { now += ms; }, close: uri => host.closed[0]({ closed: [tab(uri)] }) };
 }
 
 test('native route cleanup is cancelled during host teardown', async t => {
@@ -328,8 +338,8 @@ test('native route cleanup clears an intentional close but protects a rapidly re
         host.close(uri);
     }
     host.context.v.window.tabGroups.all = [{ tabs: [tab(reopened)] }];
-    for (const timer of [...host.timers.keys()]) timer.callback();
-    await Promise.resolve();
+    host.advance(1500);
+    await Promise.all([...host.timers.keys()].map(timer => timer.callback()));
     assert.equal(host.store.get('codex-tabs.route.v2:' + closed.toString()), undefined);
     assert.equal(host.store.get('codex-tabs.route.v2:' + reopened.toString()).path, '/local/retained');
 });
@@ -527,4 +537,184 @@ test('migration waits for the replacement to appear in the workbench before clos
     process.event({ opened: [replacement] });
     await new Promise(setImmediate);
     assert.deepEqual(group.tabs, [replacement]);
+});
+
+test('slot types resolve only validated workspace bindings and retain encoded and custom editors', () => {
+    const uri = owned('slot'), type = PANEL_PREFIX + 'slot-4';
+    const vscode = { Uri: { parse: parseUri } };
+    const slot = { input: { viewType: 'mainThreadWebview-' + type } };
+    assert.equal(tabUri(vscode, slot), undefined);
+    assert.equal(tabUri(vscode, slot, new Map([[type, 'file:///Codex?codexOpen=foreign']])), undefined);
+    assert.equal(tabUri(vscode, slot, new Map([[type, 'invalid URI']])), undefined);
+    assert.equal(tabUri(vscode, slot, new Map([[type, uri.toString()]])).toString(), uri.toString());
+    assert.equal(tabUri(vscode, tab(uri)).toString(), uri.toString());
+    assert.equal(tabUri(vscode, tab(uri, 'chatgpt.conversationEditor')).toString(), uri.toString());
+    for (const value of [-1, 0, 1.5, '2', Number.MAX_SAFE_INTEGER + 1]) {
+        assert.deepEqual(validEntries(vscode, { version: 1, tabs: [{ uri: uri.toString(), viewColumn: 1, slot: value }] }),
+            [{ uri: uri.toString(), viewColumn: 1 }]);
+    }
+});
+
+test('saved slots are bound before initial capture and restore and survive another host', async t => {
+    const uri = owned('saved-slot'), type = PANEL_PREFIX + 'slot-7';
+    const entry = { uri: uri.toString(), viewColumn: 2, slot: 7 };
+    const workspace = state({ [WORKSPACE_TABS_KEY]: { version: 1, tabs: [entry] } });
+    const slotTypes = new Map(), existing = { input: { viewType: 'mainThreadWebview-' + type } };
+    const process = processFixture(t, workspace, [{ viewColumn: 2, tabs: [existing] }], { slotTypes });
+    await process.controller.ready;
+    assert.deepEqual(process.calls, []);
+    assert.equal(slotTypes.get(type), uri.toString());
+    await process.controller.dispose();
+    const next = processFixture(t, workspace, [], { slotTypes: new Map(), slotPanels: true });
+    await next.controller.ready;
+    assert.equal(next.calls.length, 1);
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), { version: 1, tabs: [entry] });
+});
+
+test('large restores parse linearly and persist at most the initial and final slot inventories', async t => {
+    const count = 256, documents = Array.from({ length: count }, (_, i) => owned('linear-' + i));
+    const workspace = state({ [WORKSPACE_TABS_KEY]: snapshot(documents.map(uri => [uri, 1])) });
+    const current = processFixture(t, workspace, [], { slotTypes: new Map(), slotPanels: true });
+    await current.controller.ready;
+    assert.equal(current.calls.length, count);
+    assert.ok(current.metrics.parses <= count * 3, 'restore must not reparse every existing tab on each open');
+    assert.ok(workspace.updates.length <= 2, 'restore must not serialize and queue every intermediate inventory');
+    const parses = current.metrics.parses, updates = workspace.updates.length;
+    const group = current.vscode.window.tabGroups.all[0];
+    for (let i = 0; i < 100; i++) {
+        current.event({ changed: [group.tabs[i]] });
+        current.groupEvent({ changed: [group] });
+    }
+    await new Promise(setImmediate);
+    assert.ok(current.metrics.parses - parses <= 100, 'focus and title events must not scan the workspace');
+    assert.equal(workspace.updates.length, updates);
+    assert.equal(workspace.get(WORKSPACE_TABS_KEY).tabs.length, count);
+});
+
+test('slot reuse identifies a close by the original tab and releases only confirmed absent documents', async t => {
+    const a = owned('old-slot'), b = owned('new-slot'), type = PANEL_PREFIX + 'slot-1';
+    const slotTypes = new Map([[type, a.toString()]]), released = [];
+    const original = { input: { viewType: 'mainThreadWebview-' + type } };
+    const group = { viewColumn: 1, tabs: [original] }, workspace = state();
+    const current = processFixture(t, workspace, [group], { slotTypes, releaseSlot: key => released.push(key) });
+    await current.controller.ready;
+    slotTypes.set(type, b.toString());
+    const replacement = { input: { viewType: 'mainThreadWebview-' + type } };
+    group.tabs = [replacement];
+    current.event({ closed: [original], opened: [replacement] });
+    await current.controller.flush();
+    assert.deepEqual(released, [a.toString()]);
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), { version: 1, tabs: [{ uri: b.toString(), viewColumn: 1, slot: 1 }] });
+    group.tabs = [];
+    current.event({ closed: [replacement] });
+    group.viewColumn = 3;
+    group.tabs = [replacement];
+    current.event({ opened: [replacement] });
+    await current.controller.flush();
+    assert.deepEqual(released, [a.toString()]);
+    assert.equal(workspace.get(WORKSPACE_TABS_KEY).tabs[0].viewColumn, 3);
+});
+
+test('migration waits for the matching bound slot and preserves focus through the custom opener', async t => {
+    const uri = owned('slot-migration'), wrong = owned('wrong'), slotTypes = new Map();
+    const group = { viewColumn: 2, isActive: true, tabs: [] };
+    const legacy = Object.assign(tab(uri, 'chatgpt.conversationEditor'), { group, isActive: true });
+    group.tabs.push(legacy);
+    const calls = [];
+    const current = processFixture(t, state(), [group], { slotTypes,
+        openPanel: async (...args) => { calls.push(args); return true; } });
+    await current.controller.ready;
+    assert.equal(calls[0][0].toString(), uri.toString());
+    assert.deepEqual(calls[0][1], { restore: true, importNativeNew: false, viewColumn: 2, preserveFocus: false });
+    const type = PANEL_PREFIX + 'slot-1';
+    slotTypes.set(type, wrong.toString());
+    const unrelated = { input: { viewType: 'mainThreadWebview-' + type }, group };
+    group.tabs.push(unrelated);
+    current.event({ opened: [unrelated] });
+    await new Promise(setImmediate);
+    assert.ok(group.tabs.includes(legacy));
+    const match = PANEL_PREFIX + 'slot-2';
+    slotTypes.set(match, uri.toString());
+    const replacement = { input: { viewType: 'mainThreadWebview-' + match }, group };
+    group.tabs.push(replacement);
+    current.event({ opened: [replacement] });
+    await new Promise(setImmediate);
+    assert.ok(!group.tabs.includes(legacy));
+    assert.ok(group.tabs.includes(unrelated));
+    assert.ok(group.tabs.includes(replacement));
+});
+
+test('a failed inventory write remains retryable after unchanged capture', async t => {
+    const workspace = state(), update = workspace.update;
+    let failed = false;
+    workspace.update = async (...args) => {
+        if (!failed) { failed = true; throw new Error('injected memento failure'); }
+        return update(...args);
+    };
+    const uri = owned('retry-write');
+    const current = processFixture(t, workspace, [{ viewColumn: 1, tabs: [tab(uri)] }]);
+    await current.controller.ready;
+    await current.controller.capture();
+    assert.equal(current.errors.length, 1);
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), snapshot([[uri, 1]]));
+});
+
+test('a controller restarted during a pending write restores the latest queued inventory', async t => {
+    const workspace = state(), update = workspace.update;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    workspace.update = async (...args) => { await gate; return update(...args); };
+    const uri = owned('queued'), original = tab(uri), group = { viewColumn: 1, tabs: [original] };
+    const first = processFixture(t, workspace, [group]);
+    group.viewColumn = 3;
+    first.groupEvent({ changed: [group] });
+    const disposed = first.controller.dispose();
+    const next = processFixture(t, workspace);
+    release();
+    await disposed;
+    await next.controller.ready;
+    assert.equal(next.calls[0][2].viewColumn, 3);
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY), snapshot([[uri, 3]]));
+});
+
+test('foreign file closes do not schedule delayed workspace scans', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const uri = owned('ignore-files'), group = { viewColumn: 1, tabs: [tab(uri)] }, workspace = state();
+    const current = processFixture(t, workspace, [group]);
+    await current.controller.ready;
+    const parses = current.metrics.parses, updates = workspace.updates.length;
+    for (let i = 0; i < 10; i++) {
+        current.event({ closed: [tab(owned('file').with({ scheme: 'file' }))] });
+        t.mock.timers.tick(1000);
+    }
+    await Promise.resolve();
+    assert.equal(current.metrics.parses, parses);
+    assert.equal(workspace.updates.length, updates);
+});
+
+test('close deadlines settle during sustained events while recent closes retain their grace', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const a = owned('deadline-a'), b = owned('deadline-b'), survivor = owned('deadline-survivor');
+    const group = { viewColumn: 1, tabs: [tab(a), tab(b), tab(survivor)] }, released = [];
+    const current = processFixture(t, state(), [group], { releaseSlot: key => released.push(key) });
+    await current.controller.ready;
+    current.event({ closed: group.tabs.splice(0, 1) });
+    t.mock.timers.tick(1000);
+    current.event({ closed: group.tabs.splice(0, 1) });
+    for (let i = 0; i < 4; i++) {
+        current.event({ changed: [group.tabs[0]] });
+        t.mock.timers.tick(100);
+    }
+    assert.deepEqual(released, []);
+    current.event({ changed: [group.tabs[0]] });
+    t.mock.timers.tick(100);
+    assert.deepEqual(released, [a.toString()]);
+    for (let i = 0; i < 9; i++) {
+        current.event({ changed: [group.tabs[0]] });
+        t.mock.timers.tick(100);
+    }
+    assert.deepEqual(released, [a.toString()]);
+    current.event({ changed: [group.tabs[0]] });
+    t.mock.timers.tick(100);
+    assert.deepEqual(released, [a.toString(), b.toString()]);
 });

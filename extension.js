@@ -13,6 +13,9 @@ const { Script } = require('node:vm');
 const targets = require('./lib/targets');
 const { createWorkspaceTabs, WORKSPACE_TABS_KEY, OPEN_PANEL, PANEL_PREFIX } = require('./lib/workspace-tabs');
 
+const draftIdentity = require('./lib/draft-identity');
+const { createPanelSlots } = require('./lib/panel-slots');
+
 const CODEX_EXT_ID = 'openai.chatgpt';
 const PATCH_MARKER = 'path:`/Codex`';
 // Codex keeps writing files for a moment after the extension registry reports
@@ -80,27 +83,116 @@ function codexTabsMethods(ids) {
     async codexTabsOpenDocument(uri, options) {
         if (uri?.scheme !== "openai-codex" || uri.authority !== "route" ||
             !(uri.path === "/Codex" && new URLSearchParams(uri.query).get("codexOpen"))) throw new Error("Invalid Codex tab URI");
-        const type = ${JSON.stringify(PANEL_PREFIX)} + encodeURIComponent(uri.toString());
+        const uriKey = uri.toString();
+        const slot = options?.slot;
+        if (slot !== undefined && (!Number.isSafeInteger(slot) || slot < 1)) throw new Error("Invalid Codex tab slot");
+        const type = ${JSON.stringify(PANEL_PREFIX)} + (slot !== undefined ? "slot-" + slot : encodeURIComponent(uriKey));
+        this.codexTabsDocuments ??= new Map();
+        this.codexTabsPanelTypes ??= new Map();
         this.codexTabsOpening ??= new Map();
-        if (this.codexTabsOpening.has(type)) return this.codexTabsOpening.get(type);
-        for (const panel of this.editorPanels.keys()) if (this.isPanelAlive(panel) && panel.viewType === type) return true;
+        const existing = this.codexTabsDocuments.get(uriKey);
+        if (existing && !existing.closed && (!existing.initialized || this.isPanelAlive(existing.panel))) {
+            if (options?.restore !== true) {
+                existing.panel.reveal?.(options?.viewColumn, options?.preserveFocus === true);
+                return existing.initialize();
+            }
+            return true;
+        }
+        if (this.codexTabsOpening.has(uriKey)) return this.codexTabsOpening.get(uriKey);
+        const occupied = this.codexTabsPanelTypes.get(type);
+        if (occupied && !occupied.closed && occupied.uri !== uriKey) throw new Error("Codex tab slot is already occupied");
+        this.codexTabsWatchClosedTabs();
         const panel = ${ids.ns}.window.createWebviewPanel(type, "Codex", {
             viewColumn: options?.viewColumn ?? ${ids.ns}.ViewColumn.Active, preserveFocus: options?.preserveFocus === true
-        }, {enableScripts:true, retainContextWhenHidden:true});
+        }, {enableScripts:true, retainContextWhenHidden:true, ...(options?.restore === true ? {localResourceRoots:[]} : {})});
+        const record = {panel, uri:uriKey, type, closed:false, initialized:false};
+        const nonce = options?.restore === true ? require("crypto").randomBytes(16).toString("base64") : "";
+        const csp = '<meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; script-src &#39;nonce-' + nonce + '&#39;">';
+        this.codexTabsDocuments.set(uriKey, record);
+        this.codexTabsPanelTypes.set(type, record);
+        let timer, initializing, mounted = false;
+        const listeners = [];
+        const cleanBootstrap = () => {
+            if (timer !== undefined) clearTimeout(timer);
+            for (const listener of listeners.splice(0)) listener.dispose();
+        };
+        panel.onDidDispose?.(()=>{
+            record.closed = true;
+            cleanBootstrap();
+            if (this.codexTabsDocuments.get(uriKey) === record) this.codexTabsDocuments.delete(uriKey);
+            if (this.codexTabsPanelTypes.get(type) === record) this.codexTabsPanelTypes.delete(type);
+            this.codexTabsQueueClosedUri?.(uriKey, this.editorPanels.get(panel)?.codexTabsRouteWrite);
+        });
+        const initialize = record.initialize = async () => {
+            if (record.closed) return false;
+            if (initializing) return initializing;
+            if (record.initialized) return true;
+            initializing = (async()=>{
+                try {
+                    await this.resolveCustomEditor({uri}, panel, {get isCancellationRequested(){return record.closed}});
+                } finally {
+                    if (record.closed && this.editorPanels.has(panel)) {
+                        this.removePanel?.(panel);
+                        this.editorPanels.delete(panel);
+                    }
+                }
+                if (record.closed) return false;
+                record.initialized = this.isPanelAlive(panel);
+                if (record.initialized) cleanBootstrap();
+                return record.initialized;
+            })().catch(error=>{
+                if (options?.restore !== true) { panel.dispose(); throw error; }
+                if (!record.closed) {
+                    this.logger.warning("Unable to initialize restored Codex tab", {safe:{}, sensitive:{error}});
+                    panel.webview.options = {enableScripts:true, enableCommandUris:false, localResourceRoots:[]};
+                    // Retrying creates a fresh native panel so partial native subscriptions are disposed first.
+                    panel.webview.html = '<!doctype html><meta charset="utf-8">' + csp + '<p>Не удалось открыть Codex.</p><button id="retry">Повторить</button><script nonce="' + nonce + '">const api=acquireVsCodeApi();document.getElementById("retry").onclick=()=>api.postMessage({type:"codex-tabs-bootstrap-retry"});</script>';
+                }
+                return false;
+            });
+            return initializing;
+        };
+        const schedule = () => {
+            if (timer !== undefined) clearTimeout(timer);
+            if (!mounted || record.closed || record.initialized || initializing) return;
+            // A new panel reports visible before the workbench places it behind another tab.
+            // Wait for the mounted bootstrap and a stable visible state, including inactive split groups.
+            timer = setTimeout(()=>{
+                timer = undefined;
+                if (!record.closed && mounted && panel.visible) void initialize();
+            }, 100);
+        };
         const opening = (async()=>{
             if (options?.importNativeNew === true && uri.query.startsWith("codexOpen=import-")) {
-                const key = "codex-tabs.route.v2:" + uri.toString();
+                const key = "codex-tabs.route.v2:" + uriKey;
                 if (await this.globalState.getStored(key) == null) {
                     const oldUri = uri.with({path:"/extension/panel/new",query:""});
                     const old = await this.globalState.getStored("codex-tabs.route.v2:" + oldUri.toString());
                     if (old?.path) await this.globalState.update(key, old);
                 }
             }
-            await this.resolveCustomEditor({uri}, panel, {isCancellationRequested:false});
-            return this.isPanelAlive(panel);
-        })().catch(error=>{panel.dispose();throw error});
-        this.codexTabsOpening.set(type, opening);
-        try { return await opening; } finally { this.codexTabsOpening.delete(type); }
+            if (record.closed) return false;
+            if (options?.restore !== true) return initialize();
+            const saved = await this.globalState.getStored("codex-tabs.route.v2:" + uriKey);
+            if (record.closed) return false;
+            const path = typeof saved?.path === "string" ? saved.path : uri.path;
+            this.codexTabsPresent(panel, path, saved?.conversationId, saved?.title);
+            listeners.push(panel.webview.onDidReceiveMessage(message=>{
+                if (message?.type === "codex-tabs-bootstrap-mounted") { mounted = true; schedule(); }
+                if (message?.type === "codex-tabs-bootstrap-retry" && !record.closed) {
+                    panel.dispose();
+                    void this.codexTabsOpenDocument(uri, {...options, restore:false}).catch(error=>{
+                        this.logger.warning("Unable to reopen Codex tab", {safe:{}, sensitive:{error}});
+                        void ${ids.ns}.window.showErrorMessage("Не удалось открыть Codex. Попробуйте открыть вкладку снова.");
+                    });
+                }
+            }));
+            listeners.push(panel.onDidChangeViewState(()=>schedule()));
+            panel.webview.html = '<!doctype html><meta charset="utf-8">' + csp + '<script nonce="' + nonce + '">const api=acquireVsCodeApi();function mounted(){if(document.visibilityState!=="hidden")requestAnimationFrame(()=>requestAnimationFrame(()=>api.postMessage({type:"codex-tabs-bootstrap-mounted"})));}document.addEventListener("visibilitychange",mounted);mounted();</script>';
+            return true;
+        })().catch(error=>{if (!record.closed) panel.dispose();throw error});
+        this.codexTabsOpening.set(uriKey, opening);
+        try { return await opening; } finally { if (this.codexTabsOpening.get(uriKey) === opening) this.codexTabsOpening.delete(uriKey); }
     }
     codexTabsPreview(text) {
         return typeof text === "string" ? text.trim().split(/\\r?\\n/, 1)[0].slice(0, 120) : undefined;
@@ -168,28 +260,62 @@ function codexTabsMethods(ids) {
     }
     codexTabsWatchClosedTabs() {
         if (this.codexTabsCloseWatcher) return;
-        const timers = new Set();
+        const pending = new Map(), tabUris = new WeakMap();
+        let timer, disposed = false;
+        const owned = uri => uri?.scheme === "openai-codex" && uri.authority === "route" &&
+            (uri.path === "/Codex" && new URLSearchParams(uri.query).get("codexOpen") || uri.path === "/extension/panel/new" && !uri.query);
+        const tabUri = (tab, closing = false) => {
+            if (tabUris.has(tab)) return tabUris.get(tab);
+            let uri = tab.input?.uri;
+            const type = tab.input?.viewType?.replace(/^mainThreadWebview-/, "");
+            if (!uri && type?.startsWith(${JSON.stringify(PANEL_PREFIX)})) {
+                const record = this.codexTabsPanelTypes?.get(type);
+                if (record && !closing) { tabUris.set(tab, record.uri); return record.uri; }
+                if (/^slot-[0-9]+$/.test(type.slice(${PANEL_PREFIX.length}))) return;
+                try { uri = ${ids.ns}.Uri.parse(decodeURIComponent(type.slice(${PANEL_PREFIX.length}))); } catch { return; }
+            }
+            if (owned(uri)) { const value = uri.toString(); tabUris.set(tab, value); return value; }
+        };
+        const flush = async () => {
+            timer = undefined;
+            if (disposed) return;
+            const now = Date.now(), candidates = [];
+            let next = Infinity;
+            for (const [uri, close] of pending) {
+                if (close.deadline <= now) { candidates.push([uri, close]); pending.delete(uri); }
+                else next = Math.min(next, close.deadline);
+            }
+            if (next !== Infinity) timer = setTimeout(flush, Math.max(0, next - now));
+            if (!candidates.length) return;
+            await Promise.allSettled(candidates.map(([, close])=>close.write));
+            if (disposed) return;
+            const live = new Set();
+            // One inventory pass per close batch, shared by every candidate URI.
+            for (const group of ${ids.ns}.window.tabGroups.all) for (const tab of group.tabs) {
+                const uri = tabUri(tab);
+                if (uri) live.add(uri);
+            }
+            for (const [uri] of candidates) {
+                if (pending.has(uri) || live.has(uri) || this.codexTabsDocuments?.has(uri)) continue;
+                void this.globalState.update("codex-tabs.route.v2:" + uri, undefined).catch(error=>{
+                    this.logger.warning("Unable to clear Codex tab route", {safe:{}, sensitive:{error}});
+                });
+            }
+        };
+        this.codexTabsQueueClosedUri = (uri, write) => {
+            if (disposed) return;
+            pending.set(uri, {deadline:Date.now() + 1500, write:write ?? pending.get(uri)?.write});
+            if (timer === undefined) timer = setTimeout(flush, 1500);
+        };
         this.codexTabsCloseWatcher = ${ids.ns}.window.tabGroups.onDidChangeTabs(event => {
-            for (const tab of event.closed) {
-                let uri = tab.input?.uri;
-                const viewType = tab.input?.viewType?.replace(/^mainThreadWebview-/, "");
-                if (!uri && viewType?.startsWith(${JSON.stringify(PANEL_PREFIX)}))
-                    try { uri = ${ids.ns}.Uri.parse(decodeURIComponent(viewType.slice(${PANEL_PREFIX.length}))); } catch { continue; }
-                if (uri?.scheme !== "openai-codex" || uri.authority !== "route" || !(uri.path === "/Codex" && new URLSearchParams(uri.query).get("codexOpen") || uri.path === "/extension/panel/new" && !uri.query)) continue;
-                const key = "codex-tabs.route.v2:" + uri.toString();
-                const timer = setTimeout(() => {
-                    timers.delete(timer);
-                    const type = ${JSON.stringify(PANEL_PREFIX)} + encodeURIComponent(uri.toString());
-                    const stillOpen = ${ids.ns}.window.tabGroups.all.some(group => group.tabs.some(item => item.input?.uri?.toString() === uri.toString() || item.input?.viewType?.replace(/^mainThreadWebview-/, "") === type));
-                    if (!stillOpen) this.globalState.update(key, undefined).catch(error => {
-                        this.logger.warning("Unable to clear Codex tab route", {safe:{}, sensitive:{error}});
-                    });
-                }, 1500);
-                timers.add(timer);
+            for (const tab of [...(event.opened ?? []), ...(event.changed ?? [])]) tabUri(tab);
+            for (const tab of event.closed ?? []) {
+                const uri = tabUri(tab, true);
+                if (uri) this.codexTabsQueueClosedUri(uri);
             }
         });
         this.subscriptions.push(this.codexTabsCloseWatcher);
-        this.subscriptions.push({dispose:()=>{for(const timer of timers)clearTimeout(timer);timers.clear()}});
+        this.subscriptions.push({dispose:()=>{disposed=true;clearTimeout(timer);pending.clear();this.codexTabsQueueClosedUri=undefined}});
     }
     codexTabsNameUpdated(method, params, hostId) {
         if (method !== "thread/name/updated" || typeof params?.threadId !== "string") return;
@@ -315,7 +441,7 @@ async function openCodexTab(viewColumn) {
         });
         return;
     }
-    await vscode.commands.executeCommand(OPEN_PANEL, makeCodexNewTabUri(), {
+    await panelSlots.open(makeCodexNewTabUri(), {
         viewColumn: activeColumn || vscode.ViewColumn.Active,
         preserveFocus: false,
     });
@@ -911,12 +1037,37 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
             },
         },
         {
+            id: 'host-managed-panel-lookup', file: extensionPath,
+            marker: 'const __tabsPanel=this.codexTabsPanelsByView?.get(',
+            transform(content) {
+                const head = /findPanelByWebview\(([\w$]+)\)\{for\(/;
+                return content.replace(head, (_, view) =>
+                    `findPanelByWebview(${view}){const __tabsPanel=this.codexTabsPanelsByView?.get(${view});if(__tabsPanel&&this.editorPanels.has(__tabsPanel))return __tabsPanel;for(`);
+            },
+        },
+        {
+            id: 'host-draft-identity-meta', file: extensionPath,
+            marker: '<meta name="codex-tabs-draft-identity"',
+            transform(content) {
+                const head = /initialRouteMetaTag\(([\w$]+)\)\{(?=[^{}]+?return [\w$]+\?)/;
+                const match = head.exec(content);
+                if (!match) return null;
+                const html = '<meta name="initial-route"';
+                const start = content.indexOf(html, match.index);
+                if (start < 0 || start - match.index > 350) return null;
+                const code = "${__tabsDraft ? '<meta name=\"codex-tabs-draft-identity\" content=\"' + encodeURIComponent(__tabsDraft) + '\">' : ''}";
+                return content.slice(0, match.index) + match[0]
+                    + `const __tabsDraft=this.editorPanels.get(${match[1]})?.codexTabsDocumentId;`
+                    + content.slice(match.index + match[0].length, start) + code + content.slice(start);
+            },
+        },
+        {
             id: 'host-custom-document-restore', file: extensionPath,
             marker: 'codexTabsKey:__tabsKey',
             transform(content) {
                 const params = parseParams(content, 'async resolveCustomEditor');
                 if (!params) return null;
-                const [doc, panel] = params;
+                const [doc, panel, token] = params;
                 const start = content.indexOf('async resolveCustomEditor(');
                 const end = findBraceSpanEnd(content, content.indexOf('{', start));
                 let method = content.slice(start, end + 1);
@@ -924,9 +1075,9 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 const found = parse.exec(method);
                 if (!found) return null;
                 const route = found[1];
-                const init = `this.codexTabsWatchClosedTabs();const __tabsKey="codex-tabs.route.v2:"+${doc}.uri.toString();let ${route}=${ids.parserFn}(${doc}.uri);const __saved=await this.globalState.getStored(__tabsKey);if(__saved&&typeof __saved.path==="string"){const __restored=${ids.parserFn}(${doc}.uri.with({path:__saved.path.split("?")[0],query:__saved.path.includes("?")?__saved.path.slice(__saved.path.indexOf("?")+1):""}));if(__restored)${route}=__restored;}this.codexTabsPresent(${panel},${route}?.path,${route}?.conversationId,__saved?.title??${route}?.routeLabel);`;
+                const init = `this.codexTabsWatchClosedTabs();const __tabsKey="codex-tabs.route.v2:"+${doc}.uri.toString();let ${route}=${ids.parserFn}(${doc}.uri);const __saved=await this.globalState.getStored(__tabsKey);if(${token}?.isCancellationRequested)return;if(${panel}.webview)(this.codexTabsPanelsByView??=new WeakMap()).set(${panel}.webview,${panel});if(__saved&&typeof __saved.path==="string"){const __restored=${ids.parserFn}(${doc}.uri.with({path:__saved.path.split("?")[0],query:__saved.path.includes("?")?__saved.path.slice(__saved.path.indexOf("?")+1):""}));if(__restored)${route}=__restored;}this.codexTabsPresent(${panel},${route}?.path,${route}?.conversationId,__saved?.title??${route}?.routeLabel);`;
                 method = replaceLiteral(method, found[0], init);
-                method = replaceLiteral(method, `initialRoute:${route}.path`, `initialRoute:${route}.path,codexTabsKey:__tabsKey,codexTabsThread:${route}.conversationId,codexTabsHost:${route}.hostId??"local",codexTabsTitleSequence:0,codexTabsLabel:__saved?.title`);
+                method = replaceLiteral(method, `initialRoute:${route}.path`, `initialRoute:${route}.path,codexTabsKey:__tabsKey,codexTabsDocumentId:${doc}.uri.path==="/Codex"?new URLSearchParams(${doc}.uri.query).get("codexOpen"):undefined,codexTabsThread:${route}.conversationId,codexTabsHost:${route}.hostId??"local",codexTabsTitleSequence:0,codexTabsLabel:__saved?.title`);
                 const summary = /let\{summary:([\w$]+)\}=await this\.codexMcpConnection\.getConversationSummary\(([\w$]+)\);/;
                 const summaryMatch = summary.exec(method);
                 if (!summaryMatch) return null;
@@ -1032,6 +1183,26 @@ function buildPatches(codexDir, io, report) {
             patchHistoryNavigation(assetsDir, extensionPath, ids, report);
             patchPanelLifecycle(extensionPath, ids, report);
             patchTabTitles(assetsDir, extensionPath, ids, report);
+            const composerFile = path.join(assetsDir, targets.findRouteAssetFile(assetsDir));
+            const chatGptFile = path.join(assetsDir, targets.findRouteTableFile(assetsDir));
+            if (!draftIdentity.retainedDraftLookupUsesComposerKey(fs.readFileSync(composerFile, 'utf8'),
+                fs.readFileSync(chatGptFile, 'utf8'), path.basename(composerFile))) {
+                throw new Error('Unsupported Codex retained draft key');
+            }
+            applyPatchGroup([
+                {
+                    id: 'renderer-composer-draft-key',
+                    file: composerFile,
+                    verify: text => draftIdentity.draftIdentityApplied(text, 'composer'),
+                    transform: draftIdentity.patchComposerDraftIdentity,
+                },
+                {
+                    id: 'renderer-chatgpt-home-draft-key',
+                    file: chatGptFile,
+                    verify: text => draftIdentity.draftIdentityApplied(text, 'chatgpt'),
+                    transform: draftIdentity.patchChatGptHomeDraftIdentity,
+                },
+            ], report);
             patchScopedSelection(extensionPath, report);
         });
     } finally { fs = previous; }
@@ -1106,6 +1277,8 @@ let retryCount = 0;
 let disposed = false;
 let repatchTimer = null;
 let workspaceTabs = null;
+const executeOpenPanel = (uri, options) => vscode.commands.executeCommand(OPEN_PANEL, uri, options);
+let panelSlots = createPanelSlots(executeOpenPanel);
 
 function workspaceTabsSeed(context) {
     if (context.workspaceState.get(WORKSPACE_TABS_KEY) !== undefined || !context.storageUri?.fsPath) return undefined;
@@ -1265,8 +1438,12 @@ function activate(context) {
     disposed = false;
     if (context.workspaceState && vscode.window.tabGroups) {
         workspaceTabs?.dispose();
+        panelSlots = createPanelSlots(executeOpenPanel);
         workspaceTabs = createWorkspaceTabs(vscode, context.workspaceState, {
             initialState: workspaceTabsSeed(context),
+            slotTypes: panelSlots.slotTypes,
+            openPanel: panelSlots.open,
+            releaseSlot: panelSlots.release,
             async beforeRestore() {
                 if (!(await maybeRepatch())) return false;
                 const dir = registeredCodexDir();
