@@ -686,3 +686,78 @@ test('importing the stock new tab carries its last conversation to an independen
     assert.equal(store.get('codex-tabs.route.v2:' + source.toString()).path, '/local/old');
     assert.equal(store.get('codex-tabs.route.v2:' + destination.toString()).path, '/local/changed');
 });
+
+test('closing panels releases their requests and subscriptions while the remaining panel keeps receiving events', async t => {
+    const { instance: host } = patchedHost(t);
+    delete host.registerOnDidDisposeForWebviewPanel;
+    delete host.initializeWebview;
+    const recipients = new Set(), pending = new Set(), coordinated = new Set(), chunks = new Set();
+    const clearedThreads = [];
+    let timersDisposed = 0;
+    Object.assign(host, {
+        getWebviewForPanel(panel) { try { return panel.webview; } catch { return undefined; } },
+        removePanel(panel) { host.editorPanels.delete(panel); },
+        clearPendingRequestsForWebview(view) { pending.delete(view); },
+        disposeClientCoordinationForWebview(view) { coordinated.delete(view); },
+        workerBusMessageHandler: { unregisterWebview(view) { recipients.delete(view); } },
+        chunkedMessageSender: { dispose(view) { chunks.delete(view); } },
+        rendererTimer: { dispose() { timersDisposed++; } },
+        chatSessionItemProvider: { clearPendingConversation(id) { clearedThreads.push(id); } },
+    });
+
+    function event() {
+        const callbacks = new Set();
+        return { callbacks, listen(fn) { callbacks.add(fn); return { dispose() { callbacks.delete(fn); } }; } };
+    }
+    async function open(id) {
+        const closed = event(), messages = event();
+        let disposed = false;
+        const view = { onDidReceiveMessage: messages.listen };
+        const panel = {
+            onDidDispose: closed.listen,
+            get webview() { if (disposed) throw new Error('Webview is disposed'); return view; },
+        };
+        for (const set of [recipients, pending, coordinated, chunks]) set.add(view);
+        host.editorPanels.set(panel, {});
+        host.registerOnDidDisposeForWebviewPanel(panel, id);
+        await host.initializeWebview(view, 'panel', panel.onDidDispose);
+        return { view, panel, close() {
+            disposed = true;
+            for (const fn of closed.callbacks) fn();
+            assert.equal(messages.callbacks.size, 0);
+            assert.equal(closed.callbacks.size, 0);
+        } };
+    }
+    const survivor = await open('still-open');
+    host.codexTabsLastPanel = survivor.panel;
+    for (let i = 0; i < 100; i++) (await open('closed-' + i)).close();
+    for (const set of [recipients, pending, coordinated, chunks]) assert.deepEqual([...set], [survivor.view]);
+    assert.deepEqual([...host.editorPanels.keys()], [survivor.panel]);
+    assert.equal(host.codexTabsLastPanel, survivor.panel);
+    assert.equal(timersDisposed, 100);
+    assert.equal(clearedThreads.length, 100);
+    assert.equal(host.subscriptions.length, 1);
+    survivor.close();
+    assert.equal(host.codexTabsLastPanel, undefined);
+    assert.equal(host.codexTabsViewListeners.size, 0);
+    for (const set of [recipients, pending, coordinated, chunks]) assert.equal(set.size, 0);
+});
+
+test('view listeners are removed on provider shutdown and when a native close callback throws', t => {
+    const { instance: host } = patchedHost(t);
+    const active = new Set();
+    function listen(callback) {
+        active.add(callback);
+        return { dispose() { active.delete(callback); } };
+    }
+    let disposed = 0;
+    const receiver = () => ({ dispose() { disposed++; } });
+    host.codexTabsOnViewDispose(listen, () => { throw new Error('injected close error'); }, receiver());
+    assert.throws(() => [...active][0](), /injected close error/);
+    assert.equal(active.size, 0);
+    host.codexTabsOnViewDispose(listen, () => assert.fail('shutdown only disconnects listeners'), receiver());
+    for (const handle of host.subscriptions) handle.dispose();
+    assert.equal(active.size, 0);
+    assert.equal(disposed, 2);
+    assert.equal(host.codexTabsViewListeners.size, 0);
+});
