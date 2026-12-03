@@ -259,6 +259,18 @@ function nativeArchiveFixture(root, initial = {}) {
     const addView = id => { const view = {}; host.editorPanels.set({ webview: view }, { codexTabsDocumentId: id }); return view; };
     return { host, state, storage, sharedWrites, sharedEvents, broadcasts, messages, addView };
 }
+test('panel startup reads shared composer state once, after pending native writes', async t => {
+    const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-startup-state-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const key = 'persisted-atom-state';
+    const a = nativeArchiveFixture(root, { [key]: { preference: 'old' } });
+    const get = t.mock.method(a.storage, 'get');
+    const view = a.addView('new-home');
+    const pending = a.state.enqueueUpdate(key, () => a.storage.update(key, { preference: 'current' }));
+    await Promise.all([pending, a.host.sendPersistedAtomState(view)]);
+    assert.equal(get.mock.calls.filter(call => call.arguments[0] === key).length, 1);
+    assert.deepEqual(a.messages.at(-1).message.state, { preference: 'current' });
+});
 test('native configure atomically claims legacy source before initial body sync and resyncs its own view', async () => {
     const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-native-claim-'));
     try {
