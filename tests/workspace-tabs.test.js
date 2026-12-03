@@ -931,7 +931,7 @@ test('separate cross-group close/open preserves the actual slot binding and draf
     let nativeAlive = true;
     const current = processFixture(t, workspace, [first, second], {
         slotTypes:slots.slotTypes, releaseSlot:slots.release,
-        confirmClosed:async () => !nativeAlive,
+        confirmClosed:async uris => nativeAlive ? [] : uris.map(uri => uri.toString()),
         onClosed:source => archived.push(source.toString()),
     });
     await current.controller.ready;
@@ -984,4 +984,83 @@ test('mixed saved legacy and owned documents register only supported serializer 
     await new Promise(setImmediate);
     assert.equal(registrations.length, count, 'unchanged bindings are not rewritten');
     assert.deepEqual(JSON.parse(JSON.stringify(registrations[0])), [{uri:uri.toString()}]);
+});
+
+test('a burst of 128 closes uses one native confirmation command for the entire batch', async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const uris = Array.from({length:128}, (_, i) => owned('batch-close-' + i));
+    const group = {viewColumn:1, tabs:uris.map(uri => tab(uri))};
+    let commands = 0;
+    const released = [], archived = [];
+    const current = processFixture(t, state(), [group], {
+        confirmClosed:async batch => { commands++; assert.equal(batch.length, 128); return batch.map(uri => uri.toString()); },
+        releaseSlot:uri => released.push(uri), onClosed:uri => archived.push(uri.toString()),
+    });
+    await current.controller.ready;
+    while (group.tabs.length) current.event({closed:group.tabs.splice(0, 1)});
+    t.mock.timers.tick(50);
+    await new Promise(setImmediate);
+    assert.equal(commands, 1);
+    assert.equal(released.length, 128);
+    assert.equal(archived.length, 128);
+    t.mock.timers.tick(100000);
+    await new Promise(setImmediate);
+    assert.equal(commands, 1, 'a completed batch leaves no polling timer');
+});
+
+test('persistent native confirmation errors back off finitely and never release unconfirmed owners', async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const uri = owned('batch-error'), group = {viewColumn:1, tabs:[tab(uri)]}, released = [];
+    let commands = 0, failing = true;
+    const current = processFixture(t, state(), [group], {
+        confirmClosed:async batch => { commands++; if (failing) throw new Error('native command unavailable'); return batch.map(uri => uri.toString()); },
+        releaseSlot:uri => released.push(uri), onClosed:uri => released.push(uri.toString()),
+    });
+    await current.controller.ready;
+    current.event({closed:group.tabs.splice(0)});
+    for (const delay of [50, 100, 250, 1000]) { t.mock.timers.tick(delay); await new Promise(setImmediate); }
+    assert.equal(commands, 4);
+    assert.deepEqual(released, []);
+    t.mock.timers.tick(100000);
+    await new Promise(setImmediate);
+    assert.equal(commands, 4, 'persistent failure leaves no recurring timer');
+    current.event({changed:[tab(h.uri('/foreign'))]});
+    t.mock.timers.tick(100000);
+    await new Promise(setImmediate);
+    assert.equal(commands, 4, 'ordinary tab events cannot restart exhausted polling');
+    failing = false;
+    await current.controller.retryRestore();
+    t.mock.timers.tick(50);
+    await new Promise(setImmediate);
+    assert.equal(commands, 5, 'a successful host recovery can retry the unresolved batch');
+    assert.deepEqual(released, [uri.toString(), uri.toString()]);
+    await current.controller.dispose();
+    t.mock.timers.tick(100000);
+    await new Promise(setImmediate);
+    assert.equal(commands, 5);
+});
+
+test('reopen and disposal cancel an in-flight batch without releasing a draft owner', async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const uris = [owned('batch-reopen'), owned('batch-dispose')], released = [];
+    const group = {viewColumn:1, tabs:uris.map(uri => tab(uri))};
+    let finish, commands = 0;
+    const current = processFixture(t, state(), [group], {
+        confirmClosed:batch => { commands++; return new Promise(resolve => { finish = () => resolve(batch.map(uri => uri.toString())); }); },
+        releaseSlot:uri => released.push(uri), onClosed:uri => released.push(uri.toString()),
+    });
+    await current.controller.ready;
+    current.event({closed:group.tabs.splice(0)});
+    t.mock.timers.tick(50);
+    await new Promise(setImmediate);
+    const reopened = tab(uris[0]);
+    group.tabs.push(reopened);
+    current.event({opened:[reopened]});
+    await current.controller.dispose();
+    finish();
+    await new Promise(setImmediate);
+    assert.deepEqual(released, []);
+    t.mock.timers.tick(100000);
+    await new Promise(setImmediate);
+    assert.equal(commands, 1);
 });

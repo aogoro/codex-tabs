@@ -308,12 +308,28 @@ test('native close confirmation distinguishes live moved panels and unshown seri
     const f = harness();
     await f.host.codexTabsOpenDocument(uri(1), {slot:1, restore:true});
     f.groups[0].tabs = [];
-    assert.equal(f.host.codexTabsConfirmClosed(uri(1)), false, 'moving does not dispose the native panel');
+    assert.equal(f.host.codexTabsConfirmClosed([uri(1)]).length === 1, false, 'moving does not dispose the native panel');
     f.panels[0].dispose();
-    assert.equal(f.host.codexTabsConfirmClosed(uri(1)), true);
+    assert.equal(f.host.codexTabsConfirmClosed([uri(1)]).length === 1, true);
     f.host.codexTabsRegisterDocuments([{uri:uri(2).toString(), slot:2}]);
     f.groups[0].tabs = [{input:{viewType:'mainThreadWebview-' + PREFIX + 'slot-2'}}];
-    assert.equal(f.host.codexTabsConfirmClosed(uri(2)), false, 'an unshown serialized input has a stable owner');
+    assert.equal(f.host.codexTabsConfirmClosed([uri(2)]).length === 1, false, 'an unshown serialized input has a stable owner');
     f.groups[0].tabs = [];
-    assert.equal(f.host.codexTabsConfirmClosed(uri(2)), true);
+    assert.equal(f.host.codexTabsConfirmClosed([uri(2)]).length === 1, true);
+});
+
+test('native batch confirmation scans multiple groups and editor panels once for 128 closed documents', async () => {
+    const f = harness();
+    const closed = Array.from({length:128}, (_, i) => uri('batch-' + i));
+    await f.host.codexTabsOpenDocument(uri('live'), {slot:1, restore:true});
+    f.host.codexTabsRegisterDocuments([{uri:uri('unshown').toString(), slot:2}]);
+    f.groups.push({tabs:[{input:{viewType:'mainThreadWebview-' + PREFIX + 'slot-2'}}]}, {tabs:[]});
+    let panelPasses = 0;
+    const iterator = f.host.editorPanels[Symbol.iterator].bind(f.host.editorPanels);
+    f.host.editorPanels[Symbol.iterator] = () => { panelPasses++; return iterator(); };
+    const before = f.scans;
+    const result = f.host.codexTabsConfirmClosed([...closed, uri('live'), uri('unshown')]);
+    assert.deepEqual([...result], closed.map(uri => uri.toString()));
+    assert.equal(f.scans - before, 1);
+    assert.equal(panelPasses, 1);
 });

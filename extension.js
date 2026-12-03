@@ -117,21 +117,25 @@ function codexTabsMethods(ids) {
         record.panel.reveal(options?.viewColumn, options?.preserveFocus === true);
         return true;
     }
-    codexTabsConfirmClosed(uri) {
-        const key = uri?.toString();
-        const document = this.codexTabsDocuments?.get(key);
-        if (document && !document.closed) return false;
+    codexTabsConfirmClosed(uris) {
+        if (!Array.isArray(uris)) throw new Error("Invalid Codex close confirmation request");
+        const absent = new Set(uris.map(uri=>uri.toString()));
+        for (const key of absent) {
+            const document = this.codexTabsDocuments?.get(key);
+            if (document && !document.closed) absent.delete(key);
+        }
         for (const [panel, entry] of this.editorPanels) {
-            if (entry.codexTabsKey === "codex-tabs.route.v2:" + key && this.isPanelAlive(panel)) return false;
+            const key = entry.codexTabsKey?.slice("codex-tabs.route.v2:".length);
+            if (absent.has(key) && this.isPanelAlive(panel)) absent.delete(key);
         }
         // Unshown serialized panels have no native record yet. Their view type
         // still identifies the workbench input through the stable binding.
         for (const group of ${ids.ns}.window.tabGroups.all) for (const tab of group.tabs) {
-            if (tab.input?.uri?.toString() === key) return false;
+            absent.delete(tab.input?.uri?.toString());
             const type = tab.input?.viewType?.replace(/^mainThreadWebview-/, "");
-            if (this.codexTabsSerializers?.get(type)?.uri.toString() === key) return false;
+            absent.delete(this.codexTabsSerializers?.get(type)?.uri.toString());
         }
-        return true;
+        return [...absent];
     }
     async codexTabsOpenDocument(uri, options, revivedPanel) {
         if (uri?.scheme !== "openai-codex" || uri.authority !== "route" ||
@@ -1100,7 +1104,7 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                     ['codexTabs.registerDocuments', '(entries)', 'codexTabsRegisterDocuments(entries)'],
                     ['codexTabs.revealDocument', '(uri,options)', 'codexTabsRevealDocument(uri,options)'],
                     ['codexTabs.drafts', '(options)', 'codexTabsManageDrafts(options)'],
-                    ['codexTabs.confirmClosed', '(uri)', 'codexTabsConfirmClosed(uri)'],
+                    ['codexTabs.confirmClosed', '(uris)', 'codexTabsConfirmClosed(uris)'],
                 ].map(([name, args, call]) => `${match[1]}.commands.registerCommand(${JSON.stringify(name)},${args}=>${match[3]}.${call})`).join(',');
                 return replaceLiteral(content, match[0], `(${match[3]}.subscriptions.push(${command}),${match[0]})`);
             },
@@ -1617,7 +1621,7 @@ function activate(context) {
             releaseSlot: panelSlots.release,
             revealPanel: (uri, options) => vscode.commands.executeCommand('codexTabs.revealDocument', uri, options),
             onClosed: uri => draftCommands?.closed(uri),
-            confirmClosed: uri => vscode.commands.executeCommand('codexTabs.confirmClosed', uri),
+            confirmClosed: uris => vscode.commands.executeCommand('codexTabs.confirmClosed', uris),
             async beforeRestore() {
                 if (!(await maybeRepatch())) return false;
                 if (!(await prepareWorkspaceDocuments())) return false;
