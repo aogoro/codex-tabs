@@ -41,6 +41,11 @@ function checkBundles(files, wrapperPath) {
             && wrapper.includes("executeCommand(OPEN_PANEL,") && command.includes("panelSlots.open(") && command.includes('makeCodexNewTabUri()'),
         reusablePanels: command.includes('panelSlots.open(') && host.includes('this.codexTabsPanelTypes')
             && host.includes('codex-tabs-bootstrap-mounted'),
+        archivedDrafts: host.includes('/*codex-tabs-draft-archive-v1*/')
+            && host.includes('codexTabsManageDrafts(options')
+            && host.includes('archive.update(this.storage.get(')
+            && host.includes('state:archive.snapshot(') && host.includes('value:archive.decorate(')
+            && table.includes('/*codex-tabs-owned-draft-limits-v1*/'),
         documentDrafts: host.includes('<meta name="codex-tabs-draft-identity"')
             && draftIdentityApplied(route, 'composer') && draftIdentityApplied(table, 'chatgpt')
             && retainedDraftLookupUsesComposerKey(route, table, path.basename(files.route)),

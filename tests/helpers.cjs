@@ -15,11 +15,11 @@ function parser(param = 'e', scheme = 'scheme', authority = 'auth') {
 }
 
 // A small stock bundle with real splice sites, independent of installed Cursor.
-const host = 'const scheme="openai-codex",auth="route",fallback="Codex";'
+const host = "class DraftStorage{async updatePersistedAtomValue(t,r,n){let o=me.PERSISTED_ATOM_STATE;try{await this.enqueueUpdate(o,async()=>{let i=this.storage.get(o),s=i!=null&&typeof i==\"object\"?{...i}:{},a=n==null?r:z3e(s[t]??(n.legacyStorageKey==null?void 0:s[n.legacyStorageKey]),n,l=>s[l]);a===void 0?delete s[t]:s[t]=a,await this.storage.update(o,s),this.onDidUpdateEntryEmitter.fire({key:o,value:s}),this.pendingPersistedAtomUpdates.set(t,a)})}finally{this.pendingUpdates.has(o)||(this.pendingPersistedAtomUpdates.forEach((i,s)=>{this.onDidUpdatePersistedAtomEmitter.fire({key:s,value:i})}),this.pendingPersistedAtomUpdates.clear())}}}" + 'const scheme="openai-codex",auth="route",fallback="Codex";'
     + 'function title(e){return (e||fallback).substring(0,100)}'
     + 'function uri(e){return v.Uri.file(e).with({scheme:scheme,authority:auth})}'
     + parser()
-    + 'class Host{createEditorPanel(options){let p=v.window.createWebviewPanel("x",options.title??fallback,{viewColumn:1});return this.editorPanels.set(p,{initialRoute:"/"})}'
+    + 'class Host{async readPersistedAtomState(){return {}}async sendPersistedAtomState(t){let r=await this.readPersistedAtomState();this.postMessageToWebview(t,{type:"persisted-atom-sync",state:r})}postMessageToWebview(t,r){this.deliver(t,r)}createEditorPanel(options){let p=v.window.createWebviewPanel("x",options.title??fallback,{viewColumn:1});return this.editorPanels.set(p,{initialRoute:"/"})}'
     + 'async createNewPanel(){let u=uri("/extension/panel/new");await v.commands.executeCommand("vscode.openWith",u,"chatgpt.conversationEditor",{})}'
     + 'async resolveCustomEditor(e,r,n){let i=parse(e.uri);if(!i)return;this.editorPanels.set(r,{initialRoute:i.path});let a=null,c=i.conversationId;if(c!=null)try{let{summary:s}=await this.codexMcpConnection.getConversationSummary(c);let l=s.preview;r.title=title(l)}catch{}a!=null&&this.registerOnDidDisposeForWebviewPanel(r,a),this.initializeWebview(r),i.conversationId&&(async()=>{await this.previewLoader.fetchConversationPreviews()})()}'
     + 'registerOnDidDisposeForWebviewPanel(p,id=null){this.subscriptions.push(p.onDidDispose(()=>{let w=this.getWebviewForPanel(p);this.clearPendingRequestsForWebview(w),w&&(this.disposeClientCoordinationForWebview(w),this.workerBusMessageHandler.unregisterWebview(w)),this.removePanel(p),id&&this.chatSessionItemProvider?.clearPendingConversation(id)}))}'
@@ -77,6 +77,6 @@ function runHost(code) {
 }
 
 const nativeRoute = route + 'export{key as nativeKey};';
-const nativeTable = table + 'import{nativeKey as localKey}from"./route-scope-a.js";function retained(e){return e.value.kind===`local`&&e.value.conversationId!=null?localId(e.value.conversationId):localKey(e.value)}function readRetained(e){return e.get(atom(`composer-retained-documents-v1`,{}))[retained(e)]}';
+const nativeTable = "function limitFixture(s,t){if(t.maxEntries!=null){let e=Object.keys(s);for(let n of e.slice(0,Math.max(0,e.length-t.maxEntries)))delete s[n]}if(t.maxBytes!=null){let e=2;for(let[n,r]of Object.entries(s).reverse()){let i=new TextEncoder().encode(JSON.stringify({[n]:r})).byteLength;e+=i}}return s}" + table + 'import{nativeKey as localKey}from"./route-scope-a.js";function retained(e){return e.value.kind===`local`&&e.value.conversationId!=null?localId(e.value.conversationId):localKey(e.value)}function readRetained(e){return e.get(atom(`composer-retained-documents-v1`,{}))[retained(e)]}';
 
 module.exports = { nativeRoute, nativeTable, root, source, ids, parser, host, documentTitle, route, table, hook, threadRoute, activeRouter, load, uri, runHost };

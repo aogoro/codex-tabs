@@ -16,6 +16,7 @@ const { createWorkspaceTabs, WORKSPACE_TABS_KEY, OPEN_PANEL, PANEL_PREFIX, valid
 
 const draftIdentity = require('./lib/draft-identity');
 const { createDraftCommands } = require('./lib/draft-commands');
+const { patchDraftArchiveHost, patchDraftArchiveRenderer } = require('./lib/draft-archive');
 const { createPanelSlots } = require('./lib/panel-slots');
 
 const CODEX_EXT_ID = 'openai.chatgpt';
@@ -1283,6 +1284,13 @@ function buildPatches(codexDir, io, report) {
                     transform: draftIdentity.patchChatGptHomeDraftIdentity,
                 },
             ], report);
+            applyPatchGroup([{
+                id: 'host-document-draft-archive', file: extensionPath,
+                marker: '/*codex-tabs-draft-archive-v1*/', transform: patchDraftArchiveHost,
+            }, {
+                id: 'renderer-owned-draft-limits', file: chatGptFile,
+                marker: '/*codex-tabs-owned-draft-limits-v1*/', transform: patchDraftArchiveRenderer,
+            }], report);
             patchScopedSelection(extensionPath, report);
         });
     } finally { fs = previous; }
