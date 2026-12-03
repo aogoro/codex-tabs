@@ -874,3 +874,37 @@ test('a reader rejects the fast cache when a transaction starts during verificat
     finally { fs.readFileSync = read; }
     assert.equal(raced, true);
 });
+
+test('a late native asset change is never certified by the commit', t => {
+    const f = installation(t), { api } = h.load();
+    const unrelated = path.join(f.dir, 'webview/assets/unrelated.js');
+    fs.writeFileSync(unrelated, '// initial');
+    const report = api.planPatches(f.dir);
+    const skipped = report.skipped;
+    Object.defineProperty(report, 'skipped', { get() {
+        fs.writeFileSync(unrelated, '// concurrent native update');
+        return skipped;
+    } });
+    assert.throws(() => engine.commitPlan(f.dir, report, report.plan.originals, report.plan.observations), /changed during patch commit/);
+    assert.equal(f.read('out/extension.js'), f.files['out/extension.js']);
+    assert.equal(fs.readFileSync(unrelated, 'utf8'), '// concurrent native update');
+});
+
+test('a failed asset watcher is replaced on the next stability check', t => {
+    const f = installation(t), { context } = h.load();
+    const watchers = [];
+    t.mock.method(fs, 'watch', () => {
+        const watcher = new (require('node:events').EventEmitter)();
+        watcher.close = () => { watcher.closed = true; };
+        watchers.push(watcher);
+        return watcher;
+    });
+    const read = require('node:vm').runInContext('installationSignature', context);
+    const before = read(f.dir);
+    watchers[0].emit('error', Error('temporary watch failure'));
+    const after = read(f.dir);
+    assert.ok(after && before && before !== after);
+    assert.equal(watchers[0].closed, true);
+    assert.equal(watchers.length, 2);
+    assert.equal(read(f.dir), after);
+});
