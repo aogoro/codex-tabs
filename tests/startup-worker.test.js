@@ -28,7 +28,7 @@ function installation(t) {
     return dir;
 }
 
-function harness(t, dir, WorkerType = Worker) {
+function harness(t, dir, WorkerType = Worker, targetOverrides = {}) {
     const timers = [], errors = [], workers = [], watchers = [];
     const created = new EventEmitter();
     class TrackingWorker extends WorkerType {
@@ -50,7 +50,7 @@ function harness(t, dir, WorkerType = Worker) {
         window: { showWarningMessage: async () => undefined, showInformationMessage: async () => undefined,
             showErrorMessage: message => errors.push(message) },
     }, {
-        requireOverrides: { 'node:worker_threads': { Worker: TrackingWorker }, fs: { ...fs, watch } },
+        requireOverrides: { 'node:worker_threads': { Worker: TrackingWorker }, fs: { ...fs, watch }, ...targetOverrides },
         console: { log() {}, warn() {}, error() {} },
         setTimeout(callback, ms) { const timer = { callback, ms }; timers.push(timer); return timer; },
         clearTimeout(timer) { const index = timers.indexOf(timer); if (index >= 0) timers.splice(index, 1); },
@@ -192,5 +192,56 @@ for (const event of ['error', 'update']) {
         assert.equal(await loaded.api.helpers.maybeRepatch(), true);
         assert.equal(loaded.workers.length, 3, 'only a successful retry may populate the runtime cache');
         if (event === 'error') assert.equal(loaded.watchers[0].closed, true);
+    });
+}
+
+function fileContents(root) {
+    return Object.fromEntries(fs.readdirSync(root, { recursive: true }).sort()
+        .filter(relative => fs.statSync(path.join(root, relative)).isFile())
+        .map(relative => [relative, fs.readFileSync(path.join(root, relative), 'utf8')]));
+}
+
+for (const interruption of ['registry update', 'deactivation']) {
+    test(`a real worker starts no writes after ${interruption} during settle`, { timeout: 10000 }, async t => {
+        const first = installation(t), second = installation(t);
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-worker-registry-'));
+        t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+        const extensions = path.join(home, '.cursor/extensions'), writeLog = path.join(home, 'writes.jsonl');
+        fs.mkdirSync(extensions, { recursive: true });
+        fs.writeFileSync(writeLog, '');
+        const select = dir => fs.writeFileSync(path.join(extensions, 'extensions.json'), JSON.stringify([
+            { identifier: { id: 'openai.chatgpt' }, version: 'test-1', location: { scheme: 'file', path: dir } },
+            { identifier: { id: 'aogoro.codex-tabs' }, version: 'test-wrapper', location: { scheme: 'file', path: h.root } },
+        ]));
+        select(first);
+        t.mock.method(os, 'homedir', () => home);
+        class IsolatedWorker extends Worker {
+            constructor(filename, options) {
+                super(filename, {
+                    ...options, execArgv: ['--require', path.join(__dirname, 'fixtures/worker-runtime.cjs')],
+                    workerData: { ...options.workerData, testHome: home, testWriteRoots: [first, second], testWriteLog: writeLog },
+                });
+            }
+        }
+        const before = [fileContents(first), fileContents(second)];
+        const loaded = harness(t, first, IsolatedWorker, { './lib/targets': require('../lib/targets') });
+        const gate = loaded.api.helpers.maybeRepatch(), worker = loaded.workers[0];
+        assert.ok(worker instanceof Worker);
+        const exited = new Promise(resolve => worker.once('exit', resolve));
+        // A failed assertion must not leave the handshake holding a real thread.
+        t.after(async () => { if (worker.threadId !== -1) await worker.terminate(); });
+        await new Promise((resolve, reject) => {
+            worker.on('message', message => { if (message.testPhase === 'settling') resolve(); });
+            worker.once('error', reject);
+            worker.once('exit', () => reject(Error('worker exited before reaching settle')));
+        });
+        if (interruption === 'registry update') select(second);
+        else loaded.api.deactivate();
+        worker.postMessage({ testResume: true });
+        assert.equal(await gate, false);
+        await exited;
+        assert.equal(fs.readFileSync(writeLog, 'utf8'), '', 'not even a transaction lock or staged state may be written');
+        assert.deepEqual([fileContents(first), fileContents(second)], before);
+        assert.equal(loaded.workers.length, 1, 'a stale gate must not launch another worker against the new selection');
     });
 }
