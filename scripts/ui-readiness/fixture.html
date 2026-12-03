@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Readiness probe fixture</title>
+<style>
+  button, [contenteditable], [data-markdown-text-style] { display: block; width: 220px; min-height: 25px; }
+</style>
+<div class="history" hidden><button class="history-row" data-title-aligned-trailing-rail><span data-thread-title>Synthetic history</span></button></div>
+<div data-codex-composer-root aria-disabled="true"><div contenteditable="true"></div></div>
+<div class="model-menu" data-model-picker-view="list" role="menu" hidden>
+  <button role="menuitemradio" aria-checked="true">Synthetic A</button>
+  <button role="menuitemradio" disabled>Synthetic B</button>
+</div>
+<button><span data-model-selection-label>Synthetic model</span></button>
+<div class="messages"><div data-markdown-text-style="assistant-message">Synthetic existing message</div></div>
+<script>
+  document.querySelector('.history-row').onclick = () => {
+    setTimeout(() => {
+      const message = document.createElement('div');
+      message.setAttribute('data-markdown-text-style', 'assistant-message');
+      message.textContent = 'Synthetic replacement message';
+      document.querySelector('.messages').replaceChildren(message);
+    }, 100);
+  };
+</script>
