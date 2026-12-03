@@ -1185,7 +1185,10 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 // must own the panel before the independent renderer can start.
                 const disposeCall = `this.registerOnDidDisposeForWebviewPanel(${dispose[2]},${dispose[1]})`;
                 if (method.indexOf(disposeCall) > summaryStart) {
-                    metadata = replaceLiteral(metadata, disposeCall + ',', '');
+                    if (metadata.endsWith(disposeCall)) {
+                        metadata = metadata.slice(0, -disposeCall.length);
+                        if (metadata.endsWith(',')) metadata = metadata.slice(0, -1);
+                    } else metadata = replaceLiteral(metadata, disposeCall + ',', '');
                     earlyDispose = disposeCall + ';';
                 }
                 const split = catchEnd + 1 - summaryStart;
