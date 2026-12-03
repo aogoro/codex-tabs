@@ -1162,6 +1162,7 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 method = replaceLiteral(method, `if(${summaryMatch[2]}!=null)try{`, `if(${summaryMatch[2]}!=null&&(${route}.hostId??"local")==="local")try{`);
                 method = replaceLiteral(method, summaryMatch[0], `const __tabsResponse=await this.codexMcpConnection.request("thread/read",{threadId:${summaryMatch[2]},includeTurns:false});if(__tabsResponse.error)throw __tabsResponse.error;const __tabsThread=__tabsResponse.result?.thread;let ${summaryMatch[1]}={preview:__tabsThread?.name?.trim()||__saved?.title||this.codexTabsPreview(__tabsThread?.preview),modelProvider:__tabsThread?.modelProvider};`);
                 const titleAssign = new RegExp(`${escapeRegExp(panel)}\\.title=${escapeRegExp(ids.titleFn)}\\(([\\w$]+)\\)`);
+                const titleValue = titleAssign.exec(method)?.[1];
                 method = method.replace(titleAssign, (_, value) => `this.editorPanels.get(${panel})?.codexTabsTitleSequence===0&&this.codexTabsPresent(${panel},${route}.path,${route}.conversationId,${value}??__saved?.title??${route}.routeLabel)`);
                 const dispose = /([\w$]+)!=null&&this.registerOnDidDisposeForWebviewPanel\(([\w$]+),\1\)/.exec(method);
                 if (!dispose) return null;
@@ -1170,6 +1171,35 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 if (tail < 0 || !method.includes('this.previewLoader.fetchConversationPreviews()')) return null;
                 const tailStart = method.lastIndexOf(',', tail);
                 method = method.slice(0, tailStart) + '}';
+                const summaryStart = method.indexOf(`if(${summaryMatch[2]}!=null&&(${route}.hostId??"local")==="local")try{`);
+                const catchStart = method.indexOf('catch', summaryStart);
+                const catchEnd = findBraceSpanEnd(method, method.indexOf('{', catchStart));
+                const rendererStart = method.indexOf('this.initializeWebview(', catchEnd);
+                const rendererComma = method.lastIndexOf(',', rendererStart);
+                if (summaryStart < 0 || catchStart < 0 || catchEnd < 0 || rendererStart < 0 || rendererComma < catchEnd) return null;
+                const renderer = method.slice(rendererComma + 1, -1);
+                let metadata = method.slice(summaryStart, rendererComma);
+                if (titleValue) metadata = replaceLiteral(metadata, `label:${titleValue}??void 0`, `label:__tabsEntry.codexTabsLabel??${titleValue}??void 0`);
+                let earlyDispose = '';
+                // Older bundles install the close handler after the summary. It
+                // must own the panel before the independent renderer can start.
+                const disposeCall = `this.registerOnDidDisposeForWebviewPanel(${dispose[2]},${dispose[1]})`;
+                if (method.indexOf(disposeCall) > summaryStart) {
+                    metadata = replaceLiteral(metadata, disposeCall + ',', '');
+                    earlyDispose = disposeCall + ';';
+                }
+                const split = catchEnd + 1 - summaryStart;
+                metadata = metadata.slice(0, split) + ';if(!__tabsCurrent())return;' + metadata.slice(split);
+                const managed = `${doc}.uri.path==="/Codex"&&new URLSearchParams(${doc}.uri.query).get("codexOpen")||${panel}.viewType?.startsWith(${JSON.stringify(PANEL_PREFIX)})`;
+                const background = `if(${managed}){${earlyDispose}
+                    const __tabsEntry=this.editorPanels.get(${panel});
+                    const __tabsCurrent=()=>!${token}?.isCancellationRequested&&this.isPanelAlive(${panel})
+                        &&this.editorPanels.get(${panel})===__tabsEntry&&__tabsEntry.initialRoute===${route}.path
+                        &&__tabsEntry.codexTabsThread===${route}.conversationId&&__tabsEntry.codexTabsHost===(${route}.hostId??"local");
+                    void(async()=>{${metadata}})().catch(error=>this.logger.warning("Unable to restore Codex tab metadata",{safe:{},sensitive:{error}}));
+                    ${renderer};return;
+                }`;
+                method = method.slice(0, summaryStart) + background + method.slice(summaryStart);
                 return content.slice(0, start) + method + content.slice(end + 1);
             },
         },
