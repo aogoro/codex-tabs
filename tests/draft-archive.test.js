@@ -132,7 +132,7 @@ test('legacy prompt entries remain available while native record migration write
         { legacyStorageKey: 'composer-prompt-drafts-v1', entries: { [key(id)]: { value: { prompt: 'new' } } } }, reducer);
     assert.equal(archive.record(id).atoms['composer-prompt-drafts-v1'][key(id)].prompt, 'legacy');
     assert.equal(archive.record(id).atoms['composer-prompt-drafts-v2'][key(id)].prompt, 'new');
-    assert.deepEqual(state['composer-prompt-drafts-v2'], {});
+    assert.equal(state['composer-prompt-drafts-v2'], undefined);
     archive.claim(id, false);
 });
 test('native empty draft deletion does not allocate durable records or claim directories', async () => {
@@ -226,5 +226,139 @@ for (const stage of ['before', 'after']) test('file archive remains recoverable 
         child.kill('SIGKILL');
         await new Promise(resolve => child.once('exit', resolve));
         await archive.locked(id, async () => assert.deepEqual(archive.record(id).atoms[atom][key(id)], [stage === 'before' ? 'old' : 'new']));
+    } finally { child.kill('SIGKILL'); fs.rmSync(root, { recursive: true, force: true }); }
+});
+function nativeArchiveFixture(root, initial = {}) {
+    const fixture = require('./helpers.cjs').host;
+    const context = vm.createContext({ require, process, console, structuredClone, queueMicrotask, TextEncoder,
+        me: { PERSISTED_ATOM_STATE: 'persisted-atom-state' }, z3e: reducer });
+    const { Host, DraftStorage } = vm.runInContext(patchDraftArchiveHost(fixture) + ';({Host,DraftStorage})', context);
+    const storage = memory(initial), sharedWrites = [], sharedEvents = [], broadcasts = [], messages = [];
+    const state = new DraftStorage();
+    Object.assign(state, { storage, queuedFollowUpsPath: require('node:path').join(root, 'queued-follow-ups.json'),
+        pendingUpdates: new Map(), pendingPersistedAtomUpdates: new Map(),
+        enqueueUpdate(key, task) {
+            const next = (this.pendingUpdates.get(key) ?? Promise.resolve()).catch(() => {}).then(task);
+            this.pendingUpdates.set(key, next);
+            return next.finally(() => { if (this.pendingUpdates.get(key) === next) this.pendingUpdates.delete(key); });
+        },
+        onDidUpdateEntryEmitter: { fire: value => sharedEvents.push(value) },
+        onDidUpdatePersistedAtomEmitter: { fire: value => broadcasts.push(value) } });
+    const update = storage.update;
+    storage.update = async (key, value) => { if (key === 'persisted-atom-state') sharedWrites.push(value); await update(key, value); };
+    const host = new Host();
+    host.globalState = state;
+    host.editorPanels = new Map();
+    host.readPersistedAtomState = async () => {
+        await state.pendingUpdates.get('persisted-atom-state')?.catch(() => {});
+        return storage.get('persisted-atom-state') ?? {};
+    };
+    host.findPanelByWebview = view => [...host.editorPanels].find(([panel]) => panel.webview === view)?.[0];
+    host.getWebviewForPanel = panel => panel.webview;
+    host.deliver = (view, message) => messages.push({ view, message: structuredClone(message) });
+    const addView = id => { const view = {}; host.editorPanels.set({ webview: view }, { codexTabsDocumentId: id }); return view; };
+    return { host, state, storage, sharedWrites, sharedEvents, broadcasts, messages, addView };
+}
+test('native configure atomically claims legacy source before initial body sync and resyncs its own view', async () => {
+    const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-native-claim-'));
+    try {
+        const initial = { 'persisted-atom-state': { [atom]: { [key('legacy-first')]: ['private context'], stock: ['shared'] } } };
+        const a = nativeArchiveFixture(root, initial), view = a.addView('legacy-first'), other = a.addView('unrelated');
+        await a.host.sendPersistedAtomState(view);
+        assert.equal(a.messages.at(-1).message.state[atom][key('legacy-first')], undefined);
+        await a.host.codexTabsManageDrafts({ action: 'configure', workspaceId: 'A', activeIds: ['legacy-first'] });
+        await new Promise(resolve => setImmediate(resolve));
+        const own = a.messages.filter(item => item.view === view).at(-1).message;
+        assert.deepEqual(own.state[atom][key('legacy-first')], ['private context']);
+        assert.equal(a.messages.some(item => item.view === other), false);
+        assert.deepEqual(a.storage.get('persisted-atom-state')[atom], { stock: ['shared'] });
+        const b = nativeArchiveFixture(root, initial);
+        b.addView('legacy-first');
+        await assert.rejects(b.host.codexTabsManageDrafts({ action: 'opened', workspaceId: 'B', id: 'legacy-first', recover: true }), /another workspace/);
+        assert.equal(b.messages.length, 0);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+test('native configure claims first-open legacy without a preceding sync and skips foreign ids independently', async () => {
+    const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-native-configure-'));
+    try {
+        const a = nativeArchiveFixture(root, { 'persisted-atom-state': { [atom]: { [key('foreign')]: ['A'] } } });
+        await a.host.codexTabsManageDrafts({ action: 'configure', workspaceId: 'A', activeIds: ['foreign'] });
+        const b = nativeArchiveFixture(root, { 'persisted-atom-state': { [atom]: { [key('own')]: ['B'] } } });
+        const view = b.addView('own');
+        await b.host.codexTabsManageDrafts({ action: 'configure', workspaceId: 'B', activeIds: ['foreign', 'own'] });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(b.messages.find(item => item.view === view).message.state[atom][key('own')], ['B']);
+        const archived = new DraftArchive(memory(), root);
+        assert.equal(archived.record('foreign').workspaceId, 'A');
+        assert.equal(archived.record('own').workspaceId, 'B');
+        assert.deepEqual(b.storage.get('persisted-atom-state')[atom], {});
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+test('native owned-only changes skip shared writes and broadcasts and resync only the source view', async () => {
+    const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-native-owned-'));
+    try {
+        const a = nativeArchiveFixture(root), own = a.addView('doc'), other = a.addView('other');
+        await a.host.codexTabsManageDrafts({ action: 'configure', workspaceId: 'A', activeIds: ['doc', 'other'] });
+        await new Promise(resolve => setImmediate(resolve));
+        a.messages.length = a.sharedWrites.length = a.sharedEvents.length = a.broadcasts.length = 0;
+        await a.host.handleMessage(own, { type: 'persisted-atom-update', key: atom, recordUpdate: { entries: { [key('doc')]: { value: ['new own context'] } }, maxEntries: 100 } });
+        assert.equal(a.sharedWrites.length, 0);
+        assert.equal(a.sharedEvents.length, 0);
+        assert.equal(a.broadcasts.length, 0);
+        assert.equal(a.messages.length, 1);
+        assert.equal(a.messages[0].view, own);
+        assert.equal(a.messages[0].message.type, 'persisted-atom-updated');
+        assert.deepEqual(a.messages[0].message.value[key('doc')], ['new own context']);
+        const fsRead = fs.readFileSync;
+        let reads = 0;
+        fs.readFileSync = (...args) => { reads++; return fsRead(...args); };
+        try {
+            a.host.postMessageToWebview(own, { type: 'persisted-atom-updated', key: 'ordinary-preferences', value: null, deleted: true });
+            a.host.postMessageToWebview(other, { type: 'persisted-atom-updated', key: 'ordinary-preferences', value: { enabled: true }, deleted: false });
+            assert.equal(reads, 0);
+        } finally { fs.readFileSync = fsRead; }
+        assert.equal(a.messages.at(-2).message.deleted, true);
+        await assert.rejects(a.host.handleMessage(own, { type: 'persisted-atom-update', key: atom, recordUpdate: { entries: { [key('other')]: { value: ['spoofed'] } } } }), /does not belong to this document/);
+        assert.equal(new DraftArchive(memory(), root).storage.get(new DraftArchive(memory(), root).key('other')), undefined);
+        await a.host.handleMessage(own, { type: 'persisted-atom-update', key: atom, recordUpdate: { entries: { [key('doc')]: { value: ['mixed own'] }, stock: { value: ['stock update'] } }, maxEntries: 100 } });
+        assert.equal(a.sharedWrites.length, 1);
+        assert.equal(a.sharedEvents.length, 1);
+        assert.equal(a.broadcasts.length, 1);
+        assert.deepEqual(a.storage.get('persisted-atom-state')[atom], { stock: ['stock update'] });
+        assert.deepEqual(a.messages.at(-1).message.value[key('doc')], ['mixed own']);
+        assert.deepEqual(a.messages.at(-1).message.value.stock, ['stock update']);
+        a.host.postMessageToWebview(other, { type: 'persisted-atom-updated', ...a.broadcasts[0], deleted: false });
+        assert.equal(a.messages.at(-1).message.value[key('doc')], undefined);
+        assert.deepEqual(a.messages.at(-1).message.value.stock, ['stock update']);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+test('closed same-workspace documents reopen normally without the recovery flag', async () => {
+    const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-native-reopen-'));
+    try {
+        const a = nativeArchiveFixture(root, { 'persisted-atom-state': { [atom]: { [key('reopen')]: ['saved'] } } });
+        await a.host.codexTabsManageDrafts({ action: 'configure', workspaceId: 'A', activeIds: ['reopen'] });
+        await a.host.codexTabsManageDrafts({ action: 'closed', workspaceId: 'A', id: 'reopen' });
+        a.addView('reopen');
+        await a.host.codexTabsManageDrafts({ action: 'opened', workspaceId: 'A', id: 'reopen' });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(a.messages.at(-1).message.state[atom][key('reopen')], ['saved']);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+test('legacy activation rejects another live process even in the same workspace', async () => {
+    const { spawn } = require('node:child_process');
+    const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-legacy-claim-race-'));
+    const source = { [atom]: { [key('race')]: ['saved'] } };
+    const code = `const {DraftArchive}=require(${JSON.stringify(require.resolve('../lib/draft-archive'))});const a=new DraftArchive({get(){},keys(){return[]},async update(){}},${JSON.stringify(root)});a.workspaceId='same';a.activate(${JSON.stringify(source)},'race',true).then(()=>{process.stdout.write('claimed');process.kill(process.pid,'SIGSTOP')});`;
+    const child = spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+        await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('error', reject); child.once('exit', () => reject(new Error('child exited early'))); });
+        const archive = new DraftArchive(memory(), root);
+        archive.workspaceId = 'same';
+        await assert.rejects(archive.activate(source, 'race', true), /open in another window/);
+        assert.equal(archive.activeIds?.has('race') ?? false, false);
+        child.kill('SIGKILL');
+        await new Promise(resolve => child.once('exit', resolve));
+        await archive.activate(source, 'race', true);
+        assert.deepEqual(archive.snapshot({}, 'race')[atom][key('race')], ['saved']);
     } finally { child.kill('SIGKILL'); fs.rmSync(root, { recursive: true, force: true }); }
 });
