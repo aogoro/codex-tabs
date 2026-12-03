@@ -48,7 +48,7 @@ function checkBundles(files, wrapperPath) {
         archivedDrafts: host.includes('/*codex-tabs-draft-archive-v1*/')
             && host.includes('registerCommand("codexTabs.drafts",')
             && host.includes('codexTabsManageDrafts(options')
-            && host.includes('archive.update(this.storage.get(')
+            && host.includes('archive.update(before,')
             && host.includes('state:archive.snapshot(') && host.includes('value:archive.decorate(')
             && table.includes('/*codex-tabs-owned-draft-limits-v1*/'),
         documentDrafts: host.includes('<meta name="codex-tabs-draft-identity"')
