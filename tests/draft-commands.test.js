@@ -52,3 +52,14 @@ test('deletion requires an eligible record, local confirmation and its expected 
     await f.service.remove();
     assert.equal(f.calls.at(-1).action, 'list');
 });
+
+test('configure runs once and an immediate close/reopen preserves event order', async () => {
+    const f = setup();
+    const document = uri('/Codex', 'codexOpen=saved');
+    await Promise.all([f.service.configure([document]), f.service.configure([document])]);
+    await f.service.opened(document);
+    const close = f.service.closed(document), reopen = f.service.opened(document);
+    await Promise.all([close, reopen]);
+    assert.deepEqual(f.calls.map(x => x.action), ['configure', 'closed', 'opened']);
+    assert.deepEqual(f.calls[0].activeIds, ['saved']);
+});
