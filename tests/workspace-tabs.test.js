@@ -782,3 +782,14 @@ test('native restored selection and an active foreign editor prevent fallback re
         await current.controller.ready;
     }
 });
+
+test('title updates never materialize Cursor group tabs', async t => {
+    const tabs = Array.from({ length: 64 }, (_, i) => Object.assign(tab(owned('title-' + i)), { label: 'old', isActive: false }));
+    let reads = 0;
+    const group = { viewColumn: 1, get tabs() { reads++; return [...tabs]; } };
+    const current = processFixture(t, state(), [group]);
+    await current.controller.ready;
+    const before = reads;
+    for (const tab of tabs) { tab.label = 'new'; current.event({ changed: [tab] }); }
+    assert.equal(reads, before, 'a label event must not map the complete native tab model');
+});
