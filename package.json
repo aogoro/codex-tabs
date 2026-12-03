@@ -19,7 +19,7 @@
     "Other"
   ],
   "activationEvents": [
-    "onStartupFinished"
+    "*"
   ],
   "main": "./extension.js",
   "scripts": {
@@ -38,6 +38,14 @@
       {
         "command": "codexNewTab.addToThread",
         "title": "Codex: Add to Thread"
+      },
+      {
+        "command": "codexNewTab.reopenDraft",
+        "title": "Codex Tabs: Reopen Closed Draft"
+      },
+      {
+        "command": "codexNewTab.deleteDraft",
+        "title": "Codex Tabs: Delete Closed Draft…"
       }
     ],
     "menus": {
@@ -53,6 +61,12 @@
         },
         {
           "command": "codexNewTab.addToThread"
+        },
+        {
+          "command": "codexNewTab.reopenDraft"
+        },
+        {
+          "command": "codexNewTab.deleteDraft"
         }
       ]
     },

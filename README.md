@@ -1,6 +1,6 @@
 # Codex Tabs for Cursor
 
-Open Codex conversations in separate editor tabs. Select a conversation from the shared history to open it in the current tab. Codex Tabs remembers the open tabs for each workspace. After a reload or restart it reopens any missing tabs in their editor groups and restores the last conversation in each one. An empty tab shows the Codex icon and “Codex”. A conversation tab shows the conversation title without an icon. Local titles update when a conversation is renamed.
+Open Codex conversations in separate editor tabs. Select a conversation from the shared history to open it in the current tab. Codex Tabs remembers the open tabs for each workspace. Cursor saves their positions in the editor layout. After a reload, each tab returns to its last conversation. If a tab is missing from the layout, Codex Tabs can reopen it from the workspace’s saved list. An empty tab shows the Codex icon and “Codex”. A conversation tab shows the conversation title without an icon. Local titles update when a conversation is renamed.
 
 Codex-чаты во вкладках Cursor. Выбор чата из общей истории меняет текущую вкладку. Пустая вкладка показывает значок и подпись «Codex». Во вкладке с диалогом видно его название без значка. После перезагрузки окна каждая вкладка восстанавливает свой диалог.
 
@@ -8,7 +8,7 @@ This unofficial extension requires the [OpenAI Codex extension](https://marketpl
 
 After a restart, restored tabs can show their saved titles before the Codex interface loads. Opening a restored tab loads its conversation. Once you have opened it, switching tabs keeps the editor in memory so you can return to an unfinished message or attachment.
 
-Each new Codex Tabs home tab has its own draft. If you had an unsent message in the shared home draft before upgrading, you can still find it on the home screen of the native Codex extension.
+Each new Codex Tabs home tab has its own draft. To continue an unfinished message after closing its tab, run **Codex Tabs: Reopen Closed Draft** from the Command Palette. Select the draft by its first line. To remove a saved draft, use **Codex Tabs: Delete Closed Draft…** and confirm the selection. If you had an unsent message in the shared home draft before upgrading, you can still find it on the home screen of the native Codex extension.
 
 | Command | macOS shortcut | Action |
 | --- | --- | --- |
@@ -42,6 +42,8 @@ node scripts/verify-installed.js
 When upgrading from a version that did not remember open tabs, you can import the current workspace’s saved editor layout before the first reload. On macOS, run `node scripts/capture-open-tabs.js "/path/to/your/open/workspace"` from the updated checkout. It reads the saved Codex Tabs document IDs and editor groups. Tabs from older releases that had no saved document ID need to be reopened from history once.
 
 Run `git pull --ff-only` in the linked checkout. After updating either extension, run the three verification and apply commands above, then reload the current window. OpenAI Codex loads its host code before Codex Tabs can apply changes during startup. The reload loads the patched host and webview together.
+
+An older running copy of Codex Tabs may ask you to reload after this upgrade. The patch ownership format prevents it from writing old changes over the new installation.
 
 Codex Tabs also checks for Codex updates while Cursor is running. It reports patches that no longer match the installed Codex build. To check a new build, start with the dry run below. If a previous release left unrecognized patches or a verified backup has changed, reinstall the matching official Codex extension before applying the new patches.
 

@@ -478,14 +478,16 @@ test('state and target symlinks are refused before their destinations can be wri
     assert.throws(() => engine.safePath(f.dir, '../outside'), /Invalid backup path/);
 });
 
-test('an unchanged owned installation uses a verified fast path without asset discovery', t => {
+test('an unchanged owned installation uses metadata without reading unowned asset content', t => {
     const f = installation(t), { api } = h.load();
+    const unrelated = path.join(f.dir, 'webview/assets/unrelated.js');
+    fs.writeFileSync(unrelated, '// unrelated asset');
     api.patchCodex(f.dir);
-    const readDir = fs.readdirSync;
-    fs.readdirSync = () => assert.fail('cached application must not rediscover all assets');
+    const read = fs.readFileSync;
+    fs.readFileSync = (file, ...args) => { assert.notEqual(file, unrelated, 'cached application must not read unrelated assets'); return read(file, ...args); };
     let report;
     try { report = api.patchCodex(f.dir); }
-    finally { fs.readdirSync = readDir; }
+    finally { fs.readFileSync = read; }
     assert.equal(report.fastPath, true);
     assert.equal(report.patched, false);
 });
@@ -504,7 +506,8 @@ for (const reason of ['implementation changed', 'version changed', 'incomplete p
         }
         if (reason === 'applied file changed') fs.appendFileSync(path.join(f.dir, state.files[0].file), '// external update');
         const before = tree(f.dir);
-        assert.equal(engine.fastReport(f.dir, version, fingerprint), null);
+        if (reason === 'implementation changed') assert.throws(() => engine.fastReport(f.dir, version, fingerprint), /implementation changed/);
+        else assert.equal(engine.fastReport(f.dir, version, fingerprint), null);
         assert.deepEqual(tree(f.dir), before);
     });
 }
@@ -760,4 +763,148 @@ test('view listeners are removed on provider shutdown and when a native close ca
     assert.equal(active.size, 0);
     assert.equal(disposed, 2);
     assert.equal(host.codexTabsViewListeners.size, 0);
+});
+
+test('v2 ownership fences a loaded v1 writer and restore client', t => {
+    // Both v1 write paths read owner/manifest under the transaction lock.
+    const readV1 = dir => {
+        const owner = JSON.parse(fs.readFileSync(path.join(dir, '.codex-tabs/owner.json')));
+        if (owner.owner !== 'codex-tabs' || owner.version !== 1) throw new Error('Unrecognised state directory owner');
+        const state = JSON.parse(fs.readFileSync(path.join(dir, '.codex-tabs/manifest.json')));
+        if (state.version !== 1) throw new Error('Unknown Codex Tabs backup manifest');
+        return state;
+    };
+    const f = installation(t);
+    h.load().api.patchCodex(f.dir);
+    const before = tree(f.dir);
+    assert.equal(engine.readState(f.dir).version, 2);
+    assert.throws(() => readV1(f.dir), /Unrecognised state directory owner/);
+    assert.deepEqual(tree(f.dir), before);
+});
+
+test('a v1 owned installation upgrades without losing originals', t => {
+    const f = installation(t), { api } = h.load();
+    api.patchCodex(f.dir);
+    const state = engine.readState(f.dir);
+    state.version = 1;
+    delete state.inventory;
+    fs.writeFileSync(path.join(f.dir, '.codex-tabs/manifest.json'), JSON.stringify(state));
+    fs.writeFileSync(path.join(f.dir, '.codex-tabs/owner.json'), JSON.stringify({ owner: 'codex-tabs', version: 1 }));
+    api.patchCodex(f.dir);
+    assert.equal(engine.readState(f.dir).version, 2);
+    engine.restoreOwnedBackups(f.dir);
+    for (const [file, text] of Object.entries(f.files)) assert.equal(f.read(file), text);
+});
+
+for (const change of ['content', 'addition', 'removal']) {
+    test(`discovery ${change} invalidates a prepared plan and warm cache`, t => {
+        const f = installation(t), { api } = h.load();
+        const unrelated = path.join(f.dir, 'webview/assets/unrelated.js');
+        fs.writeFileSync(unrelated, '// no anchors');
+        const report = api.planPatches(f.dir);
+        const mutate = () => {
+            if (change === 'content') fs.appendFileSync(unrelated, '// changed');
+            if (change === 'addition') fs.writeFileSync(path.join(f.dir, 'webview/assets/new.js'), '// new');
+            if (change === 'removal') fs.unlinkSync(unrelated);
+        };
+        mutate();
+        const before = tree(f.dir);
+        assert.throws(() => engine.commitPlan(f.dir, report, report.plan.originals, report.plan.observations), /changed during patch preparation|ENOENT/);
+        assert.deepEqual(tree(f.dir), before);
+        api.patchCodex(f.dir);
+        if (change === 'removal') fs.writeFileSync(unrelated, '// no anchors');
+        else mutate();
+        assert.equal(engine.fastReport(f.dir, 'test-1', engine.implementationFingerprint()), null);
+    });
+}
+
+test('a loaded engine refuses replaced sources and a fresh engine accepts them', t => {
+    const f = installation(t);
+    const copy = path.join(f.dir, 'checkout');
+    fs.mkdirSync(copy);
+    fs.cpSync(path.join(h.root, 'lib'), path.join(copy, 'lib'), { recursive: true });
+    fs.copyFileSync(h.source, path.join(copy, 'extension.js'));
+    const filename = path.join(copy, 'lib/patch-engine.js');
+    const old = require(filename);
+    fs.appendFileSync(path.join(copy, 'extension.js'), '\n// new release\n');
+    assert.throws(() => old.restoreOwnedBackups(f.dir), /implementation changed on disk/);
+    delete require.cache[require.resolve(filename)];
+    const fresh = require(filename);
+    assert.equal(fresh.assertFresh(), fresh.implementationFingerprint());
+});
+
+test('a pre-v2 planner cannot attest a fresh engine by reading its disk fingerprint', t => {
+    const f = installation(t), report = h.load().api.planPatches(f.dir);
+    delete report.plan.producerFingerprint;
+    const before = tree(f.dir);
+    assert.throws(() => engine.commitPlan(f.dir, report, report.plan.originals, report.plan.observations), /stale Codex Tabs planner/);
+    assert.deepEqual(tree(f.dir), before);
+});
+
+test('another checkout cannot rewrite the registered Codex installation', t => {
+    const f = installation(t), registry = require('../lib/registry');
+    const checkout = path.join(f.dir, 'registered');
+    fs.mkdirSync(checkout);
+    fs.cpSync(path.join(h.root, 'lib'), path.join(checkout, 'lib'), { recursive: true });
+    fs.copyFileSync(h.source, path.join(checkout, 'extension.js'));
+    fs.appendFileSync(path.join(checkout, 'extension.js'), '\n// registered release\n');
+    const original = registry.registeredExtension;
+    registry.registeredExtension = id => ({ dir: id === 'openai.chatgpt' ? f.dir : checkout });
+    t.after(() => { registry.registeredExtension = original; });
+    const before = tree(f.dir);
+    assert.throws(() => engine.restoreOwnedBackups(f.dir), /different Codex Tabs implementation is registered/);
+    assert.deepEqual(tree(f.dir), before);
+});
+
+test('a reader rejects the fast cache when a transaction starts during verification', t => {
+    const f = installation(t);
+    h.load().api.patchCodex(f.dir);
+    const state = engine.readState(f.dir), read = fs.readFileSync;
+    const target = path.join(f.dir, state.files[0].file);
+    let raced = false;
+    fs.readFileSync = (file, ...args) => {
+        const value = read(file, ...args);
+        if (file === target && !raced) {
+            raced = true;
+            fs.writeFileSync(path.join(f.dir, '.codex-tabs.lock'), JSON.stringify({ pid: process.pid, token: 'b'.repeat(32) }));
+        }
+        return value;
+    };
+    try { assert.equal(engine.fastReport(f.dir, state.codexVersion, state.implementation), null); }
+    finally { fs.readFileSync = read; }
+    assert.equal(raced, true);
+});
+
+test('a late native asset change is never certified by the commit', t => {
+    const f = installation(t), { api } = h.load();
+    const unrelated = path.join(f.dir, 'webview/assets/unrelated.js');
+    fs.writeFileSync(unrelated, '// initial');
+    const report = api.planPatches(f.dir);
+    const skipped = report.skipped;
+    Object.defineProperty(report, 'skipped', { get() {
+        fs.writeFileSync(unrelated, '// concurrent native update');
+        return skipped;
+    } });
+    assert.throws(() => engine.commitPlan(f.dir, report, report.plan.originals, report.plan.observations), /changed during patch commit/);
+    assert.equal(f.read('out/extension.js'), f.files['out/extension.js']);
+    assert.equal(fs.readFileSync(unrelated, 'utf8'), '// concurrent native update');
+});
+
+test('a failed asset watcher is replaced on the next stability check', t => {
+    const f = installation(t), { context } = h.load();
+    const watchers = [];
+    t.mock.method(fs, 'watch', () => {
+        const watcher = new (require('node:events').EventEmitter)();
+        watcher.close = () => { watcher.closed = true; };
+        watchers.push(watcher);
+        return watcher;
+    });
+    const read = require('node:vm').runInContext('installationSignature', context);
+    const before = read(f.dir);
+    watchers[0].emit('error', Error('temporary watch failure'));
+    const after = read(f.dir);
+    assert.ok(after && before && before !== after);
+    assert.equal(watchers[0].closed, true);
+    assert.equal(watchers.length, 2);
+    assert.equal(read(f.dir), after);
 });

@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const h = require('./helpers.cjs');
 const { createWorkspaceTabs, WORKSPACE_TABS_KEY, isOwnedUri, PANEL_PREFIX, OPEN_PANEL, tabUri, validEntries } = require('../lib/workspace-tabs');
+const { createPanelSlots } = require('../lib/panel-slots');
 
 function state(initial = {}) {
     const values = new Map(Object.entries(initial)), updates = [];
@@ -60,6 +61,8 @@ function processFixture(t, workspaceState, groups = [], options = {}) {
     const vscode = {
         Uri: { parse: text => { metrics.parses++; return parseUri(text); } }, ViewColumn: { Active: -1 }, window: { tabGroups },
         commands: { executeCommand: async (...args) => {
+            if (args[0] === 'codexTabs.drafts') return [];
+            if (args[0] === 'codexTabs.registerDocuments' || args[0] === 'codexTabs.revealDocument') return true;
             calls.push(args);
             if (failing) throw new Error('injected openWith failure');
             if (options.delayVisible) return true;
@@ -73,13 +76,14 @@ function processFixture(t, workspaceState, groups = [], options = {}) {
                 options.slotTypes.set(type, uri.toString());
             }
             const opened = { input: { viewType: 'mainThreadWebview-' + type }, group };
+            if (options.realTabs) opened.isActive = false;
             group.tabs.push(opened);
             for (const listener of tabListeners) listener({ opened: [opened], closed: [], changed: [] });
             return true;
         } },
     };
     const controller = createWorkspaceTabs(vscode, workspaceState, { initialState: options.initialState, onError: error => errors.push(error), closeDelayMs: 1500, beforeRestore: options.beforeRestore,
-        slotTypes: options.slotTypes, openPanel: options.openPanel, releaseSlot: options.releaseSlot });
+        slotTypes: options.slotTypes, openPanel: options.openPanel, releaseSlot: options.releaseSlot, revealPanel: options.revealPanel, onClosed: options.onClosed, confirmClosed: options.confirmClosed });
     t.after(() => controller.dispose());
     return {
         controller, calls, errors, vscode, metrics,
@@ -176,15 +180,13 @@ for (const closeAll of [false, true]) {
     });
 }
 
-test('teardown close events followed by disposal preserve the last durable snapshot', async t => {
+test('host teardown with open editors preserves the last durable snapshot', async t => {
     const a = owned('a'), b = owned('b'), workspace = state();
     const groups = [{ viewColumn: 2, tabs: [tab(a), tab(b)] }];
     const first = processFixture(t, workspace, groups);
     await first.controller.ready;
     await first.controller.flush();
-    const closed = groups[0].tabs.splice(0);
-    first.event({ closed });
-    first.groupEvent({ closed: groups.slice() });
+    // Extension-host teardown disposes webviews, not workbench editors.
     first.controller.dispose();
     const second = processFixture(t, workspace);
     await second.controller.ready;
@@ -356,7 +358,7 @@ test('extension activation wires workspace recovery after a safe patch gate', as
     const installation = nativeInstallation(t, true);
     fs.utimesSync(path.join(installation.dir, 'out/extension.js'), new Date(0), new Date(0));
     const a = owned('activation'), workspace = state({ [WORKSPACE_TABS_KEY]: snapshot([[a, 2]]) });
-    const process = processFixture(t, workspace);
+    const process = processFixture(t, workspace, [{viewColumn:1, tabs:[]}]);
     process.controller.dispose();
     const disposable = () => ({ dispose() {} });
     Object.assign(process.vscode, {
@@ -611,7 +613,7 @@ test('slot reuse identifies a close by the original tab and releases only confir
     group.tabs = [replacement];
     current.event({ opened: [replacement] });
     await current.controller.flush();
-    assert.deepEqual(released, [a.toString()]);
+    assert.deepEqual(released, [a.toString(), b.toString()]);
     assert.equal(workspace.get(WORKSPACE_TABS_KEY).tabs[0].viewColumn, 3);
 });
 
@@ -625,7 +627,7 @@ test('migration waits for the matching bound slot and preserves focus through th
         openPanel: async (...args) => { calls.push(args); return true; } });
     await current.controller.ready;
     assert.equal(calls[0][0].toString(), uri.toString());
-    assert.deepEqual(calls[0][1], { restore: true, importNativeNew: false, viewColumn: 2, preserveFocus: false });
+    assert.deepEqual(calls[0][1], { restore: true, importNativeNew: false, viewColumn: 2, preserveFocus: false, index: 0 });
     const type = PANEL_PREFIX + 'slot-1';
     slotTypes.set(type, wrong.toString());
     const unrelated = { input: { viewType: 'mainThreadWebview-' + type }, group };
@@ -692,29 +694,490 @@ test('foreign file closes do not schedule delayed workspace scans', async t => {
     assert.equal(workspace.updates.length, updates);
 });
 
-test('close deadlines settle during sustained events while recent closes retain their grace', async t => {
-    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
-    const a = owned('deadline-a'), b = owned('deadline-b'), survivor = owned('deadline-survivor');
-    const group = { viewColumn: 1, tabs: [tab(a), tab(b), tab(survivor)] }, released = [];
-    const current = processFixture(t, state(), [group], { releaseSlot: key => released.push(key) });
+test('workbench close is queued durably before immediate host teardown', async t => {
+    const a = owned('closed'), b = owned('retained'), workspace = state();
+    const group = { viewColumn: 1, tabs: [tab(a), tab(b)] };
+    const first = processFixture(t, workspace, [group]);
+    await first.controller.ready;
+    first.event({ closed: group.tabs.splice(0, 1) });
+    const ending = first.controller.dispose();
+    // Restart before the asynchronous Memento write completes.
+    const next = processFixture(t, workspace);
+    await ending;
+    await next.controller.ready;
+    assert.deepEqual(next.calls.map(call => call[1].toString()), [b.toString()]);
+});
+
+test('Cursor full model replacements retain only live identities and manual tab order', async t => {
+    const uris = Array.from({ length: 10 }, (_, i) => owned('model-' + i)), workspace = state();
+    const current = processFixture(t, workspace, [{ viewColumn: 1, tabs: uris.map(uri => tab(uri)) }]);
     await current.controller.ready;
-    current.event({ closed: group.tabs.splice(0, 1) });
+    for (let i = 0; i < 50; i++) {
+        const groups = [{ viewColumn: 1, tabs: uris.map(uri => tab(uri)) }];
+        current.vscode.window.tabGroups.all = groups;
+        current.groupEvent({ changed: groups });
+    }
+    const group = current.vscode.window.tabGroups.all[0];
+    group.tabs = [...group.tabs].reverse();
+    current.event({ changed: [group.tabs[0]] });
+    await current.controller.flush();
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY).tabs.map(entry => entry.uri), uris.map(uri => uri.toString()).reverse());
+    const closed = group.tabs.splice(0, 1);
+    current.event({ closed });
+    await current.controller.dispose();
+    const next = processFixture(t, workspace);
+    await next.controller.ready;
+    assert.deepEqual(next.calls.map(call => call[1].toString()), uris.map(uri => uri.toString()).reverse().slice(1));
+});
+
+test('retry after a repaired gate and transient open failure never duplicates successful documents', async t => {
+    const a = owned('retry-a'), b = owned('retry-b');
+    let permitted = false;
+    const workspace = state({ [WORKSPACE_TABS_KEY]: snapshot([[a, 1], [b, 1]]) });
+    const current = processFixture(t, workspace, [], { beforeRestore: () => permitted });
+    await current.controller.ready;
+    assert.equal(current.calls.length, 0);
+    permitted = true;
+    current.setFailing(true);
+    await current.controller.retryRestore();
+    current.setFailing(false);
+    await Promise.all([current.controller.retryRestore(), current.controller.retryRestore()]);
+    await current.controller.retryRestore();
+    assert.deepEqual(current.calls.map(call => call[1].toString()), [a, b, a, b].map(uri => uri.toString()));
+    assert.ok(current.calls.every(call => call[2].preserveFocus));
+});
+
+test('a successful delayed open is not duplicated by another restore attempt', async t => {
+    const uri = owned('delayed-retry'), workspace = state({ [WORKSPACE_TABS_KEY]: snapshot([[uri, 1]]) });
+    const current = processFixture(t, workspace, [], { delayVisible: true });
+    await current.controller.ready;
+    await current.controller.retryRestore();
+    assert.equal(current.calls.length, 1);
+});
+
+test('real boolean tab metadata restores linearly and selects only a fallback reopened tab', async t => {
+    const count = 128, uris = Array.from({ length: count }, (_, i) => owned('boolean-' + i));
+    const saved = snapshot(uris.map(uri => [uri, 1]));
+    saved.tabs[0].active = true;
+    const reveals = [];
+    const current = processFixture(t, state({ [WORKSPACE_TABS_KEY]: saved }), [], {
+        realTabs: true, revealPanel: async (...args) => reveals.push(args),
+    });
+    await current.controller.ready;
+    assert.ok(current.metrics.parses <= count * 4);
+    assert.deepEqual(reveals.map(call => call[0].toString()), [uris[0].toString()]);
+    assert.deepEqual(reveals[0][1], { viewColumn: 1, preserveFocus: true });
+    const parses = current.metrics.parses;
+    const group = current.vscode.window.tabGroups.all[0];
+    for (const tab of group.tabs) current.event({ changed: [tab] });
+    assert.ok(current.metrics.parses - parses <= count);
+});
+
+test('native restored selection and an active foreign editor prevent fallback reveal', async t => {
+    const uri = owned('selected'), saved = snapshot([[uri, 1]]);
+    saved.tabs[0].active = true;
+    for (const present of [true, false]) {
+        const existing = present ? tab(uri) : { input: { uri: h.uri('/file').with({ scheme: 'file' }) } };
+        existing.isActive = true;
+        const current = processFixture(t, state({ [WORKSPACE_TABS_KEY]: saved }), [{ viewColumn: 1, tabs: [existing] }], {
+            realTabs: true, revealPanel: () => assert.fail('keep the workbench selection'),
+        });
+        await current.controller.ready;
+    }
+});
+
+test('title updates never materialize Cursor group tabs', async t => {
+    const tabs = Array.from({ length: 64 }, (_, i) => Object.assign(tab(owned('title-' + i)), { label: 'old', isActive: false }));
+    let reads = 0;
+    const group = { viewColumn: 1, get tabs() { reads++; return [...tabs]; } };
+    const current = processFixture(t, state(), [group]);
+    await current.controller.ready;
+    const before = reads;
+    for (const tab of tabs) { tab.label = 'new'; current.event({ changed: [tab] }); }
+    assert.equal(reads, before, 'a label event must not map the complete native tab model');
+});
+
+test('individual failed documents retry automatically while successful documents remain unique', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const a = owned('auto-a'), b = owned('auto-b'), attempts = [];
+    let failed = false, current;
+    current = processFixture(t, state({ [WORKSPACE_TABS_KEY]: snapshot([[a, 1], [b, 1]]) }), [], {
+        openPanel: async (uri, options) => {
+            attempts.push(uri.toString());
+            if (uri.toString() === b.toString() && !failed) { failed = true; throw new Error('transient'); }
+            return current.vscode.commands.executeCommand(OPEN_PANEL, uri, options);
+        },
+    });
+    await current.controller.ready;
     t.mock.timers.tick(1000);
-    current.event({ closed: group.tabs.splice(0, 1) });
-    for (let i = 0; i < 4; i++) {
-        current.event({ changed: [group.tabs[0]] });
-        t.mock.timers.tick(100);
-    }
+    await new Promise(setImmediate);
+    assert.deepEqual(attempts, [a, b, b].map(uri => uri.toString()));
+    assert.deepEqual(current.calls.map(call => call[1].toString()), [a, b].map(uri => uri.toString()));
+});
+
+test('legacy migration resolves the live identity after a Cursor full model rebuild', async t => {
+    const uri = owned('rebuilt-legacy');
+    const current = processFixture(t, state(), [{ viewColumn: 1, tabs: [tab(uri, 'chatgpt.conversationEditor')] }], { delayVisible: true });
+    await current.controller.ready;
+    const legacy = tab(uri, 'chatgpt.conversationEditor'), replacement = tab(uri);
+    const group = { viewColumn: 1, tabs: [legacy, replacement] };
+    current.vscode.window.tabGroups.all.splice(0, 1, group);
+    current.groupEvent({ changed: [group] });
+    current.event({ opened: [replacement] });
+    await new Promise(setImmediate);
+    assert.deepEqual(group.tabs, [replacement]);
+});
+
+function activateRecovery(t, current, installation, extras = {}) {
+    current.controller.dispose();
+    const disposable = () => ({dispose() {}});
+    Object.assign(current.vscode, {
+        Disposable: class { constructor(dispose) { this.dispose = dispose; } },
+        extensions: { getExtension: () => ({extensionPath:installation.dir, packageJSON:{version:'test-1'}}), onDidChange:disposable },
+    });
+    current.vscode.commands.registerCommand = disposable;
+    Object.assign(current.vscode.window, {onDidChangeWindowState:disposable, showErrorMessage() {}, showWarningMessage:async () => undefined, showInformationMessage:async () => undefined});
+    const loaded = h.load(current.vscode, {setTimeout:callback => {queueMicrotask(callback); return {};}, clearTimeout() {}, console:{error() {}, warn() {}, log() {}}, ...extras});
+    t.after(() => loaded.api.deactivate());
+    loaded.api.activate({workspaceState:current.workspaceState, subscriptions:[]});
+    return loaded;
+}
+
+test('early activation registers saved native types even when every tab is already in the model', async t => {
+    const installation = nativeInstallation(t, true);
+    fs.utimesSync(path.join(installation.dir, 'out/extension.js'), new Date(0), new Date(0));
+    const uri = owned('native-present'), slotTypes = new Map(), workspace = state({[WORKSPACE_TABS_KEY]:{version:1, tabs:[{uri:uri.toString(), viewColumn:2, slot:4}]}});
+    const current = processFixture(t, workspace, [{viewColumn:2, tabs:[{input:{viewType:'mainThreadWebview-' + PANEL_PREFIX + 'slot-4'}}]}], {slotTypes});
+    current.workspaceState = workspace;
+    await current.controller.ready;
+    const registrations = [], execute = current.vscode.commands.executeCommand;
+    current.vscode.commands.executeCommand = (command, ...args) => {
+        if (command === 'codexTabs.registerDocuments') { registrations.push(args[0]); return true; }
+        return execute(command, ...args);
+    };
+    activateRecovery(t, current, installation);
+    await new Promise(setImmediate);
+    assert.ok(registrations.length >= 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(registrations[0])), [{uri:uri.toString(), slot:4}]);
+    assert.equal(current.calls.length, 0);
+});
+
+test('serializers register before the first full model and fallback waits for native revival', async t => {
+    const installation = nativeInstallation(t, true);
+    fs.utimesSync(path.join(installation.dir, 'out/extension.js'), new Date(0), new Date(0));
+    const uri = owned('early-model'), workspace = state({[WORKSPACE_TABS_KEY]:{version:1, tabs:[{uri:uri.toString(), viewColumn:1, slot:1}]}});
+    const current = processFixture(t, workspace);
+    current.workspaceState = workspace;
+    let registered = false;
+    const execute = current.vscode.commands.executeCommand;
+    current.vscode.commands.executeCommand = (command, ...args) => {
+        if (command === 'codexTabs.registerDocuments') { registered = true; return true; }
+        return execute(command, ...args);
+    };
+    activateRecovery(t, current, installation);
+    await new Promise(setImmediate);
+    assert.equal(registered, true);
+    assert.equal(current.calls.length, 0, 'an empty early API model is not missing editors');
+    const group = {viewColumn:1, tabs:[{input:{viewType:'mainThreadWebview-' + PANEL_PREFIX + 'slot-1'}}]};
+    current.vscode.window.tabGroups.all.push(group);
+    current.groupEvent({opened:[group]});
+    await new Promise(setImmediate);
+    assert.equal(current.calls.length, 0, 'native revival wins without another panel');
+});
+
+test('confirmed user closes notify once while teardown and migration never notify', async t => {
+    const a = owned('closed-hook'), nativeNew = fixtureUri('/extension/panel/new', ''), closed = [];
+    const workspace = state(), group = {viewColumn:1, tabs:[tab(a), tab(nativeNew, 'chatgpt.conversationEditor')]};
+    const current = processFixture(t, workspace, [group], {onClosed:uri => closed.push(uri.toString())});
+    await current.controller.ready;
+    assert.deepEqual(closed, [], 'migration close is internal');
+    const index = group.tabs.findIndex(item => panelUri(item).toString() === a.toString());
+    current.event({closed:group.tabs.splice(index, 1)});
+    assert.deepEqual(closed, [a.toString()]);
+    await current.controller.dispose();
+    assert.deepEqual(closed, [a.toString()], 'remaining open tabs survive teardown');
+});
+
+test('a successful repatch resumes registration and recovery after a temporary gate failure', async t => {
+    const installation = nativeInstallation(t, true);
+    fs.utimesSync(path.join(installation.dir, 'out/extension.js'), new Date(0), new Date(0));
+    const uri = owned('late-patch'), workspace = state({[WORKSPACE_TABS_KEY]:snapshot([[uri, 1]])});
+    const current = processFixture(t, workspace, [{viewColumn:1, tabs:[]}]);
+    current.workspaceState = workspace;
+    let available = false, registrations = 0;
+    const execute = current.vscode.commands.executeCommand;
+    current.vscode.commands.executeCommand = (command, ...args) => {
+        if (command === 'codexTabs.registerDocuments') { registrations++; return true; }
+        return execute(command, ...args);
+    };
+    const loaded = activateRecovery(t, current, {get dir() { return available ? installation.dir : installation.dir + '-absent'; }}, {
+        setTimeout(callback, ms) { if (ms === 1500) queueMicrotask(callback); return {}; },
+    });
+    await new Promise(setImmediate);
+    assert.equal(current.calls.length, 0);
+    available = true;
+    assert.equal(await loaded.api.helpers.maybeRepatch(), true);
+    await new Promise(setImmediate);
+    assert.ok(registrations >= 1);
+    assert.deepEqual(current.calls.map(call => call[1].toString()), [uri.toString()]);
+});
+
+test('separate cross-group close/open preserves the actual slot binding and draft owner', async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const uri = owned('moved-draft'), type = PANEL_PREFIX + 'slot-1', archived = [], opens = [];
+    const slots = createPanelSlots(async (source, options) => { opens.push({uri:source.toString(), slot:options.slot}); return true; });
+    const workspace = state({[WORKSPACE_TABS_KEY]:{version:1, tabs:[{uri:uri.toString(), viewColumn:1, slot:1}]}});
+    const original = {input:{viewType:'mainThreadWebview-' + type}}, first = {viewColumn:1, tabs:[original]}, second = {viewColumn:2, tabs:[]};
+    let nativeAlive = true;
+    const current = processFixture(t, workspace, [first, second], {
+        slotTypes:slots.slotTypes, releaseSlot:slots.release,
+        confirmClosed:async uris => nativeAlive ? [] : uris.map(uri => uri.toString()),
+        onClosed:source => archived.push(source.toString()),
+    });
+    await current.controller.ready;
+    first.tabs = [];
+    current.event({closed:[original]});
+    await current.controller.flush();
+    assert.deepEqual(workspace.get(WORKSPACE_TABS_KEY).tabs, [], 'durable deletion does not wait for slot release');
+    t.mock.timers.tick(50);
+    await new Promise(setImmediate);
+    assert.equal(slots.slotTypes.get(type), uri.toString(), 'a live moving panel keeps its identity');
+    const moved = {input:{viewType:'mainThreadWebview-' + type}, group:second};
+    second.tabs.push(moved);
+    current.event({opened:[moved]});
+    await current.controller.flush();
+    assert.equal(tabUri(current.vscode, moved, slots.slotTypes).toString(), uri.toString());
+    assert.deepEqual(archived, [], 'moving a draft never archives its owner');
+    await slots.open(uri, {preserveFocus:true});
+    assert.deepEqual(opens, [{uri:uri.toString(), slot:1}], 'the same draft and slot are reused after moving');
+    assert.equal(workspace.get(WORKSPACE_TABS_KEY).tabs[0].viewColumn, 2);
+    nativeAlive = false;
+    current.event({closed:second.tabs.splice(0)});
+    t.mock.timers.tick(50);
+    await new Promise(setImmediate);
+    assert.deepEqual(archived, [uri.toString()]);
+    assert.equal(slots.slotTypes.size, 0, 'a real disposal releases the bounded slot');
+});
+
+test('mixed saved legacy and owned documents register only supported serializer bindings once', async t => {
+    const installation = nativeInstallation(t, true);
+    fs.utimesSync(path.join(installation.dir, 'out/extension.js'), new Date(0), new Date(0));
+    const uri = owned('mixed-owned'), nativeNew = fixtureUri('/extension/panel/new', '');
+    const workspace = state({[WORKSPACE_TABS_KEY]:snapshot([[nativeNew, 1], [uri, 1]])});
+    const current = processFixture(t, workspace, [{viewColumn:1, tabs:[]}]);
+    current.workspaceState = workspace;
+    const registrations = [], execute = current.vscode.commands.executeCommand;
+    current.vscode.commands.executeCommand = (command, ...args) => {
+        if (command === 'codexTabs.registerDocuments') {
+            for (const binding of args[0]) assert.equal(isOwnedUri(parseUri(binding.uri)), true);
+            registrations.push(args[0]); return true;
+        }
+        return execute(command, ...args);
+    };
+    const loaded = activateRecovery(t, current, installation);
+    await new Promise(setImmediate);
+    assert.equal(current.calls.length, 2, 'the legacy home imports independently');
+    await loaded.api.helpers.maybeRepatch();
+    await new Promise(setImmediate);
+    const count = registrations.length;
+    await loaded.api.helpers.maybeRepatch();
+    await new Promise(setImmediate);
+    assert.equal(registrations.length, count, 'unchanged bindings are not rewritten');
+    assert.deepEqual(JSON.parse(JSON.stringify(registrations[0])), [{uri:uri.toString()}]);
+});
+
+test('a burst of 128 closes uses one native confirmation command for the entire batch', async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const uris = Array.from({length:128}, (_, i) => owned('batch-close-' + i));
+    const group = {viewColumn:1, tabs:uris.map(uri => tab(uri))};
+    let commands = 0;
+    const released = [], archived = [];
+    const current = processFixture(t, state(), [group], {
+        confirmClosed:async batch => { commands++; assert.equal(batch.length, 128); return batch.map(uri => uri.toString()); },
+        releaseSlot:uri => released.push(uri), onClosed:uri => archived.push(uri.toString()),
+    });
+    await current.controller.ready;
+    while (group.tabs.length) current.event({closed:group.tabs.splice(0, 1)});
+    t.mock.timers.tick(50);
+    await new Promise(setImmediate);
+    assert.equal(commands, 1);
+    assert.equal(released.length, 128);
+    assert.equal(archived.length, 128);
+    t.mock.timers.tick(100000);
+    await new Promise(setImmediate);
+    assert.equal(commands, 1, 'a completed batch leaves no polling timer');
+});
+
+test('persistent native confirmation errors back off finitely and never release unconfirmed owners', async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const uri = owned('batch-error'), group = {viewColumn:1, tabs:[tab(uri)]}, released = [];
+    let commands = 0, failing = true;
+    const current = processFixture(t, state(), [group], {
+        confirmClosed:async batch => { commands++; if (failing) throw new Error('native command unavailable'); return batch.map(uri => uri.toString()); },
+        releaseSlot:uri => released.push(uri), onClosed:uri => released.push(uri.toString()),
+    });
+    await current.controller.ready;
+    current.event({closed:group.tabs.splice(0)});
+    for (const delay of [50, 100, 250, 1000]) { t.mock.timers.tick(delay); await new Promise(setImmediate); }
+    assert.equal(commands, 4);
     assert.deepEqual(released, []);
-    current.event({ changed: [group.tabs[0]] });
-    t.mock.timers.tick(100);
-    assert.deepEqual(released, [a.toString()]);
-    for (let i = 0; i < 9; i++) {
-        current.event({ changed: [group.tabs[0]] });
-        t.mock.timers.tick(100);
+    t.mock.timers.tick(100000);
+    await new Promise(setImmediate);
+    assert.equal(commands, 4, 'persistent failure leaves no recurring timer');
+    current.event({changed:[tab(h.uri('/foreign'))]});
+    t.mock.timers.tick(100000);
+    await new Promise(setImmediate);
+    assert.equal(commands, 4, 'ordinary tab events cannot restart exhausted polling');
+    failing = false;
+    await current.controller.retryRestore();
+    t.mock.timers.tick(50);
+    await new Promise(setImmediate);
+    assert.equal(commands, 5, 'a successful host recovery can retry the unresolved batch');
+    assert.deepEqual(released, [uri.toString(), uri.toString()]);
+    await current.controller.dispose();
+    t.mock.timers.tick(100000);
+    await new Promise(setImmediate);
+    assert.equal(commands, 5);
+});
+
+test('reopen and disposal cancel an in-flight batch without releasing a draft owner', async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const uris = [owned('batch-reopen'), owned('batch-dispose')], released = [];
+    const group = {viewColumn:1, tabs:uris.map(uri => tab(uri))};
+    let finish, commands = 0;
+    const current = processFixture(t, state(), [group], {
+        confirmClosed:batch => { commands++; return new Promise(resolve => { finish = () => resolve(batch.map(uri => uri.toString())); }); },
+        releaseSlot:uri => released.push(uri), onClosed:uri => released.push(uri.toString()),
+    });
+    await current.controller.ready;
+    current.event({closed:group.tabs.splice(0)});
+    t.mock.timers.tick(50);
+    await new Promise(setImmediate);
+    const reopened = tab(uris[0]);
+    group.tabs.push(reopened);
+    current.event({opened:[reopened]});
+    await current.controller.dispose();
+    finish();
+    await new Promise(setImmediate);
+    assert.deepEqual(released, []);
+    t.mock.timers.tick(100000);
+    await new Promise(setImmediate);
+    assert.equal(commands, 1);
+});
+
+test('fallback restoration selects saved tabs after its own realistic activation events in each group', async t => {
+    const uris = ['focus-a','focus-b','focus-c','focus-d'].map(owned);
+    const saved = snapshot(uris.map((uri, i) => [uri, i < 2 ? 1 : 2]));
+    saved.tabs[0].active = true;
+    saved.tabs[2].active = true;
+    const groups = [{viewColumn:1, tabs:[]}, {viewColumn:2, tabs:[]}], reveals = [], placements = [];
+    let current;
+    function select(group, selected) {
+        const previous = group.tabs.find(tab => tab.isActive);
+        if (previous && previous !== selected) previous.isActive = false;
+        selected.isActive = true;
+        if (previous && previous !== selected) current.event({changed:[previous]});
+        current.event({changed:[selected]});
     }
-    assert.deepEqual(released, [a.toString()]);
-    current.event({ changed: [group.tabs[0]] });
-    t.mock.timers.tick(100);
-    assert.deepEqual(released, [a.toString(), b.toString()]);
+    current = processFixture(t, state({[WORKSPACE_TABS_KEY]:saved}), groups, {
+        openPanel:async (uri, options) => {
+            placements.push(options);
+            const group = groups.find(group => group.viewColumn === options.viewColumn);
+            const previous = group.tabs.find(tab => tab.isActive);
+            if (previous) previous.isActive = false;
+            const opened = Object.assign(tab(uri), {group, isActive:true});
+            group.tabs.push(opened);
+            current.event({opened:[opened]});
+            if (previous) current.event({changed:[previous]});
+            current.event({changed:[opened]});
+            return true;
+        },
+        revealPanel:async (uri, options) => {
+            reveals.push(uri.toString());
+            assert.equal(options.preserveFocus, true);
+            const group = groups.find(group => group.viewColumn === options.viewColumn);
+            select(group, group.tabs.find(tab => panelUri(tab).toString() === uri.toString()));
+        },
+    });
+    await current.controller.ready;
+    assert.deepEqual(reveals, [uris[0], uris[2]].map(uri => uri.toString()));
+    assert.deepEqual(groups.map(group => panelUri(group.tabs.find(tab => tab.isActive)).toString()), reveals);
+    assert.ok(placements.every(options => options.preserveFocus));
+});
+
+test('a manual selection during a pending fallback open prevents saved selection from overriding it', async t => {
+    const a = owned('manual-a'), b = owned('manual-b'), saved = snapshot([[a, 1], [b, 1]]);
+    saved.tabs[0].active = true;
+    const group = {viewColumn:1, tabs:[]};
+    let current;
+    current = processFixture(t, state({[WORKSPACE_TABS_KEY]:saved}), [group], {
+        openPanel:async uri => {
+            const previous = group.tabs.find(tab => tab.isActive);
+            if (previous) previous.isActive = false;
+            const opened = Object.assign(tab(uri), {group, isActive:true});
+            group.tabs.push(opened);
+            current.event({opened:[opened]});
+            if (previous) current.event({changed:[previous]});
+            current.event({changed:[opened]});
+            if (uri.toString() === b.toString()) {
+                await Promise.resolve();
+                // The user selects a file while the opening command is pending.
+                opened.isActive = false;
+                const selected = {group, isActive:true, input:{uri:h.uri('/file').with({scheme:'file'})}};
+                group.tabs.push(selected);
+                current.event({changed:[opened, selected]});
+            }
+            return true;
+        },
+        revealPanel:() => assert.fail('keep the user selection made during restore'),
+    });
+    await current.controller.ready;
+    assert.equal(group.tabs.find(tab => tab.isActive).input.uri.scheme, 'file');
+});
+
+test('fallback selection waits for delayed workbench TabOpen events after successful commands', async t => {
+    const uris = ['late-focus-a','late-focus-b','late-focus-c'].map(owned), saved = snapshot(uris.map(uri => [uri, 1]));
+    saved.tabs[0].active = true;
+    const group = {viewColumn:1, tabs:[]}, requests = [], reveals = [];
+    const current = processFixture(t, state({[WORKSPACE_TABS_KEY]:saved}), [group], {
+        openPanel:async uri => { requests.push(uri); return true; },
+        revealPanel:async (uri, options) => { reveals.push(uri.toString()); assert.equal(options.preserveFocus, true); },
+    });
+    await current.controller.ready;
+    assert.deepEqual(reveals, []);
+    for (const [index, uri] of requests.entries()) {
+        const previous = group.tabs.find(tab => tab.isActive);
+        if (previous) previous.isActive = false;
+        const opened = Object.assign(tab(uri), {group, isActive:true});
+        group.tabs.push(opened);
+        current.event({opened:[opened]});
+        if (previous) current.event({changed:[previous]});
+        current.event({changed:[opened]});
+        await new Promise(setImmediate);
+        assert.equal(reveals.length, index === requests.length - 1 ? 1 : 0);
+    }
+    assert.deepEqual(reveals, [uris[0].toString()]);
+});
+
+test('manual selection cancels a saved selection waiting for late native tab models', async t => {
+    const uris = ['late-user-a','late-user-b'].map(owned), saved = snapshot(uris.map(uri => [uri, 1]));
+    saved.tabs[0].active = true;
+    const group = {viewColumn:1, tabs:[]};
+    const current = processFixture(t, state({[WORKSPACE_TABS_KEY]:saved}), [group], {
+        openPanel:async () => true,
+        revealPanel:() => assert.fail('a late model must not restore the superseded saved selection'),
+    });
+    await current.controller.ready;
+    const first = Object.assign(tab(uris[0]), {group, isActive:true});
+    group.tabs.push(first);
+    current.event({opened:[first]});
+    first.isActive = false;
+    const file = {group, isActive:true, input:{uri:h.uri('/file').with({scheme:'file'})}};
+    group.tabs.push(file);
+    current.event({changed:[first, file]});
+    const late = Object.assign(tab(uris[1]), {group, isActive:false});
+    group.tabs.push(late);
+    current.event({opened:[late]});
+    await new Promise(setImmediate);
+    assert.equal(file.isActive, true);
 });
