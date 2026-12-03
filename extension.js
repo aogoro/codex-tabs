@@ -1391,6 +1391,7 @@ function runPatchCycle(codexDir) {
 // marker check would not notice. Require the manifest to parse and the host
 // file's size to hold still; an unsettled install is retried on the next event.
 const assetWatchers = new Map();
+let assetWatcherEpoch = 0;
 function installationSignature(codexDir) {
     try {
         patchEngine.assertFresh(loadedPatchFingerprint);
@@ -1398,13 +1399,13 @@ function installationSignature(codexDir) {
         const assetsStat = nativeFs.statSync(assetsPath);
         const identity = assetsStat.dev + ':' + assetsStat.ino;
         let watch = assetWatchers.get(codexDir);
-        if (watch && watch.identity !== identity) {
+        if (watch && (watch.identity !== identity || watch.failed)) {
             watch.watcher.close();
             assetWatchers.delete(codexDir);
             watch = null;
         }
         if (!watch) {
-            watch = { generation: 0, identity };
+            watch = { generation: 0, epoch: ++assetWatcherEpoch, identity };
             watch.watcher = nativeFs.watch(assetsPath, { persistent: false }, () => { watch.generation++; });
             watch.watcher.on('error', () => { watch.failed = true; watch.generation++; });
             assetWatchers.set(codexDir, watch);
@@ -1413,7 +1414,7 @@ function installationSignature(codexDir) {
         return ['package.json', 'out/extension.js', 'webview/assets'].map((relative) => {
             const stat = nativeFs.statSync(path.join(codexDir, relative));
             return [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino].join(':');
-        }).join('|') + '|' + watch.generation;
+        }).join('|') + '|' + watch.epoch + ':' + watch.generation;
     } catch (_) { return null; }
 }
 
