@@ -32,6 +32,10 @@ fs.openSync = (file, flags, ...args) => {
 const timeout = global.setTimeout;
 global.setTimeout = (callback, ms, ...args) => {
     if (ms !== 1500) return timeout(callback, ms, ...args);
+    if (workerData.testAutoResume) {
+        queueMicrotask(() => callback(...args));
+        return { unref() {} };
+    }
     const resume = message => {
         if (message?.testResume !== true) return;
         parentPort.off('message', resume);

@@ -245,3 +245,67 @@ for (const interruption of ['registry update', 'deactivation']) {
         assert.equal(loaded.workers.length, 1, 'a stale gate must not launch another worker against the new selection');
     });
 }
+
+function fallbackRuntime(t, dir, registryState, { patched = false } = {}) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-worker-fallback-'));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const extensions = path.join(home, '.cursor/extensions'), writeLog = path.join(home, 'writes.jsonl');
+    fs.mkdirSync(extensions, { recursive: true });
+    fs.writeFileSync(writeLog, '');
+    if (registryState === 'malformed') fs.writeFileSync(path.join(extensions, 'extensions.json'), '{broken');
+    t.mock.method(os, 'homedir', () => home);
+    if (patched) {
+        h.load().api.patchCodex(dir);
+        fs.utimesSync(path.join(dir, 'out/extension.js'), new Date(0), new Date(0));
+    }
+    class IsolatedWorker extends Worker {
+        constructor(filename, options) {
+            super(filename, {
+                ...options, execArgv: ['--require', path.join(__dirname, 'fixtures/worker-runtime.cjs')],
+                workerData: { ...options.workerData, testHome: home, testWriteRoots: [dir], testWriteLog: writeLog, testAutoResume: true },
+            });
+        }
+    }
+    const loaded = harness(t, dir, IsolatedWorker, { './lib/targets': require('../lib/targets') });
+    const calls = [], vscode = vm.runInContext('vscode', loaded.context);
+    Object.assign(vscode, { Uri: { file: file => h.uri(file) }, ViewColumn: { Active: -1 },
+        commands: { executeCommand: async (...args) => { calls.push(args); return true; } } });
+    vscode.window.showWarningMessage = async () => 'Открыть как есть';
+    return { ...loaded, calls, writeLog, register() {
+        fs.writeFileSync(path.join(extensions, 'extensions.json'), JSON.stringify([
+            { identifier: { id: 'openai.chatgpt' }, version: 'test-1', location: { scheme: 'file', path: dir } },
+            { identifier: { id: 'aogoro.codex-tabs' }, version: 'test-wrapper', location: { scheme: 'file', path: h.root } },
+        ]));
+    } };
+}
+
+for (const registryState of ['absent', 'malformed']) {
+    test(`a patched fallback with ${registryState} registry waits for verification and opens without writes`, { timeout: 10000 }, async t => {
+        const dir = installation(t), loaded = fallbackRuntime(t, dir, registryState, { patched: true });
+        const before = fileContents(dir);
+        const opening = loaded.api.helpers.openCodexTab(2);
+        assert.equal(loaded.calls.length, 0, 'a read-only fallback still waits for the real worker gate');
+        assert.equal(loaded.workers.length, 1);
+        await opening;
+        assert.equal(loaded.calls.length, 1);
+        assert.equal(loaded.calls[0][0], 'codexTabs.openDocument');
+        assert.equal(loaded.calls[0][2].viewColumn, 2);
+        assert.equal(fs.readFileSync(loaded.writeLog, 'utf8'), '');
+        assert.deepEqual(fileContents(dir), before);
+        assert.deepEqual(loaded.errors, []);
+    });
+
+    test(`a cold fallback with ${registryState} registry writes only after registration appears`, { timeout: 10000 }, async t => {
+        const dir = installation(t), loaded = fallbackRuntime(t, dir, registryState);
+        const before = fileContents(dir);
+        await loaded.api.helpers.openCodexTab(2);
+        assert.equal(fs.readFileSync(loaded.writeLog, 'utf8'), '', 'an unregistered fallback must not start a transaction');
+        assert.equal(loaded.calls.length, 0);
+        assert.deepEqual(fileContents(dir), before);
+        loaded.register();
+        await loaded.api.helpers.openCodexTab(2);
+        assert.equal(loaded.calls.length, 1, 'registration permits a fresh verification and the original hotkey flow');
+        assert.ok(fs.existsSync(path.join(dir, '.codex-tabs/manifest.json')));
+        assert.notEqual(fs.readFileSync(loaded.writeLog, 'utf8'), '', 'the registered cold installation must actually be patched');
+    });
+}
