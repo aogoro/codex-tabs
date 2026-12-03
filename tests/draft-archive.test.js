@@ -283,6 +283,25 @@ test('opening a panel preserves native broadcasts for concurrent shared preferen
     assert.equal(a.state.pendingPersistedAtomUpdates.size, 0);
     assert.equal(a.messages.at(-1).message.state['ordinary-preferences'].enabled, true);
 });
+test('active full sync includes a native preference write ordered immediately before its refresh', async t => {
+    const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-sync-order-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const a = nativeArchiveFixture(root, { 'persisted-atom-state': { preference: 'old' } });
+    await a.host.codexTabsManageDrafts({ action: 'configure', workspaceId: 'workspace', activeIds: ['one'] });
+    const view = a.addView('one');
+    let write;
+    const enqueue = a.state.enqueueUpdate.bind(a.state);
+    a.state.enqueueUpdate = (key, task) => {
+        a.state.enqueueUpdate = enqueue;
+        write = a.state.updatePersistedAtomValue('preference', 'new');
+        return enqueue(key, task);
+    };
+    await a.host.sendPersistedAtomState(view);
+    await write;
+    assert.equal(a.broadcasts.at(-1).value, 'new');
+    assert.equal(a.messages.at(-1).message.state.preference, 'new');
+});
+
 test('a full panel sync sees attachments migrated by another archive instance', async t => {
     const root = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'codex-peer-migration-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
