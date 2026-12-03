@@ -47,7 +47,7 @@ function checkBundles(files, wrapperPath) {
         renderedTitle: read(files.title).includes('function __codexTabsUseTitleRoute()')
             && route.includes('document.__codexTabsDocumentTitle') && host.includes('case"codex-tabs-rendered-title":'),
         titleNotification: host.includes('this.codexTabsNameUpdated(') && host.includes('"thread/name/updated"'),
-        scopedSelection: host.includes('this.codexTabsLastPanel=') && host.includes('.sendMessageToPanel(__codexTabsScopedSelection,{type:"add-context-file"'),
+        scopedSelection: targets.tracksFocusedPanel(host) && host.includes('.sendMessageToPanel(__codexTabsScopedSelection,{type:"add-context-file"'),
         panelIcon: targets.panelIconOnResolve(host) && targets.panelIconOnCreate(host),
         titleIconDeduplicated: targets.titleIconDedupApplied(host),
         closedPanelCleanup: host.includes('const __codexTabsClosingView=this.getWebviewForPanel(')

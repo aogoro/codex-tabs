@@ -997,7 +997,7 @@ function patchScopedSelection(extensionPath, report) {
         },
         {
             id: 'host-track-selection-panel', file: extensionPath,
-            marker: 'this.codexTabsLastPanel=',
+            verify: targets.tracksFocusedPanel,
             transform(content) {
                 const start = content.indexOf('setFocusedViewForWebview(');
                 if (start < 0) return null;
