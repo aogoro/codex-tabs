@@ -10,15 +10,19 @@ function event() {
     return { listen(fn) { callbacks.add(fn); return { dispose() { callbacks.delete(fn); } }; }, fire(value) { for (const fn of [...callbacks]) fn(value); } };
 }
 function harness() {
-    const panels = [], timers = new Set(), store = new Map(), writes = [], closed = event();
+    const panels = [], timers = new Set(), store = new Map(), writes = [], closed = event(), serializers = new Map();
     let scans = 0, heavy = 0, fail = false, now = 0;
     const groups = [{ tabs: [] }];
     const tabGroups = { get all() { scans++; return groups; }, onDidChangeTabs: closed.listen };
-    const v = { ViewColumn: { Active: 1 }, Uri: { joinPath: (...parts) => parts.join('/'), parse: value => { const url = new URL(value); return h.uri(url.pathname, url.search.slice(1)); } }, window: { tabGroups, showErrorMessage() {}, createWebviewPanel(type, title, placement, options) {
+    const v = { ViewColumn: { Active: 1 }, Uri: { joinPath: (...parts) => parts.join('/'), parse: value => { const url = new URL(value); return h.uri(url.pathname, url.search.slice(1)); } }, window: { tabGroups, showErrorMessage() {}, registerWebviewPanelSerializer(type, serializer) {
+        assert.ok(!serializers.has(type), 'one serializer per native type');
+        serializers.set(type, serializer);
+        return {dispose() { serializers.delete(type); }};
+    }, createWebviewPanel(type, title, placement, options) {
         const dispose = event(), state = event(), messages = event();
-        const panel = { viewType: type, title, visible: true, active: false, options, webview: { html: '', onDidReceiveMessage: messages.listen }, onDidDispose: dispose.listen, onDidChangeViewState: state.listen,
+        const panel = { viewType: type, viewColumn: placement?.viewColumn, title, visible: true, active: false, options, webview: { html: '', onDidReceiveMessage: messages.listen }, onDidDispose: dispose.listen, onDidChangeViewState: state.listen,
             dispose() { if (this.dead) return; this.dead = true; dispose.fire(); host.editorPanels.delete(this); },
-            reveal() { this.visible = true; }, mount() { messages.fire({ type: 'codex-tabs-bootstrap-mounted' }); }, retry() { messages.fire({ type: 'codex-tabs-bootstrap-retry' }); }, show(visible) { this.visible = visible; state.fire({ webviewPanel: this }); } };
+            reveal(viewColumn, preserveFocus) { this.revealed = {viewColumn, preserveFocus}; this.visible = true; }, mount() { messages.fire({ type: 'codex-tabs-bootstrap-mounted' }); }, retry() { messages.fire({ type: 'codex-tabs-bootstrap-retry' }); }, show(visible) { this.visible = visible; state.fire({ webviewPanel: this }); } };
         panels.push(panel);
         return panel;
     } } };
@@ -26,7 +30,7 @@ function harness() {
     const methods = vm.runInContext('codexTabsMethods({ns:"v",parserFn:"parse",uriFn:"uri"})', context);
     const host = vm.runInNewContext('new (class Host {' + methods + '})()', { v, require, Date: class extends Date { static now() { return now; } }, URLSearchParams, setTimeout(fn, ms) { const timer = { fn, ms }; timers.add(timer); return timer; }, clearTimeout(timer) { timers.delete(timer); } });
     Object.assign(host, { editorPanels: new Map(), subscriptions: [], extensionUri: '', logger: { warning() {} }, globalState: { async getStored(key) { return store.get(key); }, async update(key, value) { writes.push([key, value]); store.set(key, value); } }, isPanelAlive(panel) { return !panel.dead && this.editorPanels.has(panel); }, async resolveCustomEditor(doc, panel, token) { heavy++; host.editorPanels.set(panel, { uri: doc.uri }); if (fail) throw new Error('recoverable'); assert.equal(token.isCancellationRequested, false); } });
-    return { host, panels, store, writes, timers, groups, closed, get scans() { return scans; }, get heavy() { return heavy; }, fail(value) { fail = value; }, advance(ms) { now += ms; }, async tick(ms) { now += ms; for (const timer of [...timers]) if (timer.ms === ms && timers.delete(timer)) timer.fn(); await Promise.resolve(); await Promise.resolve(); } };
+    return { host, panels, serializers, createPanel: v.window.createWebviewPanel, store, writes, timers, groups, closed, get scans() { return scans; }, get heavy() { return heavy; }, fail(value) { fail = value; }, advance(ms) { now += ms; }, async tick(ms) { now += ms; for (const timer of [...timers]) if (timer.ms === ms && timers.delete(timer)) timer.fn(); await Promise.resolve(); await Promise.resolve(); } };
 }
 const uri = n => h.uri('/Codex', 'codexOpen=' + n);
 const key = n => 'codex-tabs.route.v2:' + uri(n).toString();
@@ -250,4 +254,66 @@ test('foreground open waits for an in-flight restore of the same document', asyn
     assert.equal(f.panels.length, 1);
     assert.equal(initialized, 1);
     assert.equal(f.panels[0].webview.html, 'native renderer');
+});
+
+test('native serializers reuse revived panels and current workbench groups without heavy initialization', async () => {
+    const f = harness();
+    f.host.codexTabsRegisterDocuments([{uri:uri(1).toString(), slot:1}, {uri:uri(2).toString(), slot:2}]);
+    f.host.codexTabsRegisterDocuments([{uri:uri(1).toString(), slot:1}]);
+    assert.equal(f.serializers.size, 2);
+    const first = f.createPanel(PREFIX + 'slot-1', 'Original', {viewColumn:3}, {retainContextWhenHidden:true});
+    const second = f.createPanel(PREFIX + 'slot-2', 'Original', {viewColumn:2}, {retainContextWhenHidden:true});
+    first.visible = false;
+    await f.serializers.get(PREFIX + 'slot-1').deserializeWebviewPanel(first, {});
+    await f.serializers.get(PREFIX + 'slot-2').deserializeWebviewPanel(second, {});
+    assert.equal(f.panels.length, 2, 'revival must not create another workbench editor');
+    assert.equal(f.host.codexTabsDocuments.get(uri(1).toString()).panel, first);
+    assert.equal(f.host.codexTabsDocuments.get(uri(2).toString()).panel, second);
+    assert.equal(first.viewColumn, 3);
+    assert.equal(second.viewColumn, 2);
+    assert.equal(f.heavy, 0);
+    first.mount(); second.mount();
+    await f.tick(100);
+    assert.equal(f.heavy, 1, 'only a mounted and currently visible editor initializes');
+    first.show(true);
+    first.mount();
+    await f.tick(100);
+    assert.equal(f.heavy, 2);
+    assert.equal(first.options.retainContextWhenHidden, true);
+});
+
+test('one native serializer follows slot reuse and belongs to provider subscriptions', async () => {
+    const f = harness();
+    await f.host.codexTabsOpenDocument(uri(1), {slot:1});
+    f.panels[0].dispose();
+    f.host.codexTabsRegisterDocuments([{uri:uri(2).toString(), slot:1}]);
+    const revived = f.createPanel(PREFIX + 'slot-1', 'Codex', {viewColumn:2}, {retainContextWhenHidden:true});
+    await f.serializers.get(PREFIX + 'slot-1').deserializeWebviewPanel(revived, {});
+    assert.equal(f.host.codexTabsDocuments.get(uri(2).toString()).panel, revived);
+    assert.equal(f.serializers.size, 1);
+    for (const subscription of f.host.subscriptions) subscription.dispose();
+    assert.equal(f.serializers.size, 0);
+});
+
+test('native reveal preserves external focus and does not initialize a hidden document', async () => {
+    const f = harness();
+    await f.host.codexTabsOpenDocument(uri(1), {slot:1, restore:true});
+    assert.equal(await f.host.codexTabsRevealDocument(uri(1), {viewColumn:3, preserveFocus:true}), true);
+    assert.deepEqual(f.panels[0].revealed, {viewColumn:3, preserveFocus:true});
+    assert.equal(f.heavy, 0);
+    assert.equal(await f.host.codexTabsRevealDocument(uri(2), {preserveFocus:true}), false);
+});
+
+test('native close confirmation distinguishes live moved panels and unshown serialized inputs from disposal', async () => {
+    const f = harness();
+    await f.host.codexTabsOpenDocument(uri(1), {slot:1, restore:true});
+    f.groups[0].tabs = [];
+    assert.equal(f.host.codexTabsConfirmClosed(uri(1)), false, 'moving does not dispose the native panel');
+    f.panels[0].dispose();
+    assert.equal(f.host.codexTabsConfirmClosed(uri(1)), true);
+    f.host.codexTabsRegisterDocuments([{uri:uri(2).toString(), slot:2}]);
+    f.groups[0].tabs = [{input:{viewType:'mainThreadWebview-' + PREFIX + 'slot-2'}}];
+    assert.equal(f.host.codexTabsConfirmClosed(uri(2)), false, 'an unshown serialized input has a stable owner');
+    f.groups[0].tabs = [];
+    assert.equal(f.host.codexTabsConfirmClosed(uri(2)), true);
 });

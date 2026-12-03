@@ -12,7 +12,7 @@ const path = require('path');
 const { wrap } = require('node:module');
 const { Script } = require('node:vm');
 const targets = require('./lib/targets');
-const { createWorkspaceTabs, WORKSPACE_TABS_KEY, OPEN_PANEL, PANEL_PREFIX } = require('./lib/workspace-tabs');
+const { createWorkspaceTabs, WORKSPACE_TABS_KEY, OPEN_PANEL, PANEL_PREFIX, validEntries, isOwnedUri } = require('./lib/workspace-tabs');
 
 const draftIdentity = require('./lib/draft-identity');
 const { createPanelSlots } = require('./lib/panel-slots');
@@ -81,7 +81,58 @@ function titleCases(content, ids) {
 // Embedded in the native provider: each custom document keeps its own route.
 function codexTabsMethods(ids) {
     return `
-    async codexTabsOpenDocument(uri, options) {
+    codexTabsRegisterDocuments(entries) {
+        if (!Array.isArray(entries)) throw new Error("Invalid Codex document bindings");
+        this.codexTabsSerializers ??= new Map();
+        for (const entry of entries) {
+            const uri = ${ids.ns}.Uri.parse(entry.uri);
+            if (uri.scheme !== "openai-codex" || uri.authority !== "route" || uri.path !== "/Codex" ||
+                !new URLSearchParams(uri.query).get("codexOpen")) throw new Error("Invalid Codex tab URI");
+            const slot = entry.slot;
+            if (slot !== undefined && (!Number.isSafeInteger(slot) || slot < 1)) throw new Error("Invalid Codex tab slot");
+            const type = ${JSON.stringify(PANEL_PREFIX)} + (slot === undefined ? encodeURIComponent(uri.toString()) : "slot-" + slot);
+            const occupied = this.codexTabsPanelTypes?.get(type);
+            if (occupied && !occupied.closed && occupied.uri !== uri.toString()) throw new Error("Codex tab slot is already occupied");
+            const existing = this.codexTabsSerializers.get(type);
+            if (existing) { if (existing.uri.toString() !== uri.toString()) existing.uri = uri; continue; }
+            const binding = {uri, slot};
+            const registration = ${ids.ns}.window.registerWebviewPanelSerializer(type, {
+                deserializeWebviewPanel: async panel => {
+                    await this.codexTabsOpenDocument(binding.uri, {restore:true, slot:binding.slot,
+                        viewColumn:panel.viewColumn, preserveFocus:true}, panel);
+                }
+            });
+            this.codexTabsSerializers.set(type, binding);
+            this.subscriptions.push(registration);
+        }
+        return true;
+    }
+    async codexTabsRevealDocument(uri, options) {
+        const key = uri?.toString();
+        const opening = this.codexTabsOpening?.get(key);
+        if (opening && !(await opening)) return false;
+        const record = this.codexTabsDocuments?.get(key);
+        if (!record || record.closed) return false;
+        record.panel.reveal(options?.viewColumn, options?.preserveFocus === true);
+        return true;
+    }
+    codexTabsConfirmClosed(uri) {
+        const key = uri?.toString();
+        const document = this.codexTabsDocuments?.get(key);
+        if (document && !document.closed) return false;
+        for (const [panel, entry] of this.editorPanels) {
+            if (entry.codexTabsKey === "codex-tabs.route.v2:" + key && this.isPanelAlive(panel)) return false;
+        }
+        // Unshown serialized panels have no native record yet. Their view type
+        // still identifies the workbench input through the stable binding.
+        for (const group of ${ids.ns}.window.tabGroups.all) for (const tab of group.tabs) {
+            if (tab.input?.uri?.toString() === key) return false;
+            const type = tab.input?.viewType?.replace(/^mainThreadWebview-/, "");
+            if (this.codexTabsSerializers?.get(type)?.uri.toString() === key) return false;
+        }
+        return true;
+    }
+    async codexTabsOpenDocument(uri, options, revivedPanel) {
         if (uri?.scheme !== "openai-codex" || uri.authority !== "route" ||
             !(uri.path === "/Codex" && new URLSearchParams(uri.query).get("codexOpen"))) throw new Error("Invalid Codex tab URI");
         const uriKey = uri.toString();
@@ -91,7 +142,14 @@ function codexTabsMethods(ids) {
         this.codexTabsDocuments ??= new Map();
         this.codexTabsPanelTypes ??= new Map();
         this.codexTabsOpening ??= new Map();
-        const existing = this.codexTabsDocuments.get(uriKey);
+        let existing = this.codexTabsDocuments.get(uriKey);
+        if (revivedPanel && existing && existing.panel !== revivedPanel && !existing.closed) {
+            if (existing.initialized) { revivedPanel.dispose(); return true; }
+            // Prefer the workbench's restored input and position over a racing
+            // fallback placeholder. The active renderer, if any, always wins.
+            existing.panel.dispose();
+            existing = undefined;
+        }
         if (existing && !existing.closed && (!existing.initialized || this.isPanelAlive(existing.panel))) {
             // Finish metadata/import and placeholder setup before a foreground
             // open initializes this document. Otherwise a late restore can
@@ -108,9 +166,11 @@ function codexTabsMethods(ids) {
         const occupied = this.codexTabsPanelTypes.get(type);
         if (occupied && !occupied.closed && occupied.uri !== uriKey) throw new Error("Codex tab slot is already occupied");
         this.codexTabsWatchClosedTabs();
-        const panel = ${ids.ns}.window.createWebviewPanel(type, "Codex", {
+        this.codexTabsRegisterDocuments([{uri:uriKey, slot}]);
+        const panel = revivedPanel ?? ${ids.ns}.window.createWebviewPanel(type, "Codex", {
             viewColumn: options?.viewColumn ?? ${ids.ns}.ViewColumn.Active, preserveFocus: options?.preserveFocus === true
         }, {enableScripts:true, retainContextWhenHidden:true, ...(options?.restore === true ? {localResourceRoots:[]} : {})});
+        if (revivedPanel) panel.webview.options = {enableScripts:true, enableCommandUris:false, localResourceRoots:[]};
         const record = {panel, uri:uriKey, type, closed:false, initialized:false};
         const nonce = options?.restore === true ? require("crypto").randomBytes(16).toString("base64") : "";
         const csp = '<meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; script-src &#39;nonce-' + nonce + '&#39;">';
@@ -1031,7 +1091,12 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
             transform(content) {
                 const match = /([\w$]+)\.commands\.registerCommand\("chatgpt\.addToThread",async\(\)=>([\w$]+)\(([\w$]+)\)\)/.exec(content);
                 if (!match) return null;
-                const command = `${match[1]}.commands.registerCommand("codexTabs.openDocument",(uri,options)=>${match[3]}.codexTabsOpenDocument(uri,options))`;
+                const command = [
+                    ['codexTabs.openDocument', '(uri,options)', 'codexTabsOpenDocument(uri,options)'],
+                    ['codexTabs.registerDocuments', '(entries)', 'codexTabsRegisterDocuments(entries)'],
+                    ['codexTabs.revealDocument', '(uri,options)', 'codexTabsRevealDocument(uri,options)'],
+                    ['codexTabs.confirmClosed', '(uri)', 'codexTabsConfirmClosed(uri)'],
+                ].map(([name, args, call]) => `${match[1]}.commands.registerCommand(${JSON.stringify(name)},${args}=>${match[3]}.${call})`).join(',');
                 return replaceLiteral(content, match[0], `(${match[3]}.subscriptions.push(${command}),${match[0]})`);
             },
         },
@@ -1285,6 +1350,7 @@ let retryCount = 0;
 let disposed = false;
 let repatchTimer = null;
 let workspaceTabs = null;
+let prepareWorkspaceDocuments = null;
 const executeOpenPanel = (uri, options) => vscode.commands.executeCommand(OPEN_PANEL, uri, options);
 let panelSlots = createPanelSlots(executeOpenPanel);
 
@@ -1435,12 +1501,26 @@ function scheduleRetry() {
     }, REPATCH_DEBOUNCE_MS);
 }
 
+function resumeWorkspaceRecovery() {
+    if (disposed || !prepareWorkspaceDocuments) return;
+    void prepareWorkspaceDocuments().then(prepared => {
+        if (prepared && !disposed) return workspaceTabs?.retryRestore();
+        if (!prepared) scheduleRetry();
+    }).catch(error => {
+        console.error('[codex-tabs] workspace registration:', error);
+        scheduleRetry();
+    });
+}
+
 function maybeRepatch() {
     if (disposed) return Promise.resolve(false);
     if (cycleInFlight) return cycleInFlight;
     const codexDir = registeredCodexDir();
     const signature = codexDir && installationSignature(codexDir);
-    if (codexDir && signature && codexDir === patchedDir && signature === patchedSignature) return Promise.resolve(true);
+    if (codexDir && signature && codexDir === patchedDir && signature === patchedSignature) {
+        resumeWorkspaceRecovery();
+        return Promise.resolve(true);
+    }
     cycleInFlight = (async () => {
         try {
             if (!codexDir) throw new Error('Registered OpenAI Codex extension not found');
@@ -1458,6 +1538,10 @@ function maybeRepatch() {
             return false;
         }
     })().finally(() => { cycleInFlight = null; });
+    void cycleInFlight.then(success => {
+        // Do not await restoration from its own patch gate.
+        if (success) resumeWorkspaceRecovery();
+    });
     return cycleInFlight;
 }
 
@@ -1466,15 +1550,52 @@ function activate(context) {
     if (context.workspaceState && vscode.window.tabGroups) {
         workspaceTabs?.dispose();
         panelSlots = createPanelSlots(executeOpenPanel);
+        const initialState = workspaceTabsSeed(context);
+        const savedEntries = validEntries(vscode, context.workspaceState.get(WORKSPACE_TABS_KEY) ?? initialState);
+        let registration;
+        let registeredSignature;
+        prepareWorkspaceDocuments = () => {
+            if (disposed) return Promise.resolve(false);
+            if (registration) return registration;
+            const dir = registeredCodexDir();
+            if (reloadRequired(dir, dir && targets.readCodexVersion(dir))) return Promise.resolve(false);
+            const bindings = new Map(savedEntries.filter(entry => !entry.slot && isOwnedUri(vscode.Uri.parse(entry.uri)))
+                .map(entry => [entry.uri, {uri:entry.uri}]));
+            for (const [type, uri] of panelSlots.slotTypes) {
+                if (!isOwnedUri(vscode.Uri.parse(uri))) continue;
+                bindings.set(type, {uri, slot:Number(type.slice((PANEL_PREFIX + 'slot-').length))});
+            }
+            if (!bindings.size) return Promise.resolve(true);
+            const signature = JSON.stringify([...bindings.values()]);
+            if (signature === registeredSignature) return Promise.resolve(true);
+            registration = Promise.resolve(vscode.commands.executeCommand('codexTabs.registerDocuments', [...bindings.values()]))
+                .then(result => { if (result === true) registeredSignature = signature; return result === true; })
+                .finally(() => { registration = undefined; });
+            return registration;
+        };
+        let resolveModel;
+        const modelReady = vscode.window.tabGroups.all.length ? Promise.resolve(true) : new Promise(resolve => { resolveModel = resolve; });
+        if (resolveModel) {
+            const modelListener = vscode.window.tabGroups.onDidChangeTabGroups(() => {
+                if (!vscode.window.tabGroups.all.length) return;
+                resolveModel(true);
+                modelListener.dispose();
+            });
+            context.subscriptions.push(modelListener, {dispose() { resolveModel(false); }});
+        }
         workspaceTabs = createWorkspaceTabs(vscode, context.workspaceState, {
-            initialState: workspaceTabsSeed(context),
+            initialState,
             slotTypes: panelSlots.slotTypes,
             openPanel: panelSlots.open,
             releaseSlot: panelSlots.release,
+            revealPanel: (uri, options) => vscode.commands.executeCommand('codexTabs.revealDocument', uri, options),
+            confirmClosed: uri => vscode.commands.executeCommand('codexTabs.confirmClosed', uri),
             async beforeRestore() {
                 if (!(await maybeRepatch())) return false;
-                const dir = registeredCodexDir();
-                return !disposed && !reloadRequired(dir, dir && targets.readCodexVersion(dir));
+                if (!(await prepareWorkspaceDocuments())) return false;
+                // Register serializers first: native revival may itself cause
+                // the first complete tab model to arrive.
+                return await modelReady && !disposed;
             },
         });
         context.subscriptions.push(workspaceTabs);
@@ -1519,6 +1640,7 @@ function deactivate() {
     assetWatchers.clear();
     const pending = workspaceTabs?.dispose();
     workspaceTabs = null;
+    prepareWorkspaceDocuments = null;
     if (repatchTimer) clearTimeout(repatchTimer);
     repatchTimer = null;
     return pending;

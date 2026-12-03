@@ -60,7 +60,8 @@ function uri(routePath, query = '') {
 
 function runHost(code) {
     const calls = [], store = new Map(), closed = [];
-    const v = { Uri: { joinPath: (...parts) => parts.join('/'), file: p => { const [pathname, query = ''] = p.split('?'); return uri(pathname, query); } }, commands: { executeCommand: async (...args) => calls.push(args) }, window: { tabGroups: { all: [], onDidChangeTabs: fn => { closed.push(fn); return { dispose() {} }; } } } };
+    const serializers = new Map();
+    const v = { Uri: { parse: value => { const url = new URL(value); return uri(url.pathname, url.search.slice(1)).with({scheme:url.protocol.slice(0, -1), authority:url.host}); }, joinPath: (...parts) => parts.join('/'), file: p => { const [pathname, query = ''] = p.split('?'); return uri(pathname, query); } }, commands: { executeCommand: async (...args) => calls.push(args) }, window: { registerWebviewPanelSerializer(type, serializer) { serializers.set(type, serializer); return {dispose() { serializers.delete(type); }}; }, tabGroups: { all: [], onDidChangeTabs: fn => { closed.push(fn); return { dispose() {} }; } } } };
     const context = vm.createContext({ v, setTimeout, console, URLSearchParams });
     const instance = vm.runInContext(code + ';new Host()', context);
     Object.assign(instance, {
@@ -72,7 +73,7 @@ function runHost(code) {
         findPanelByWebview(view) { return [...this.editorPanels.keys()].find(p => p.webview === view); },
         sendMessageToPanel(panel, message) { calls.push({ panel, message }); },
     });
-    return { instance, context, calls, store, closed };
+    return { instance, context, calls, store, closed, serializers };
 }
 
 const nativeRoute = route + 'export{key as nativeKey};';
