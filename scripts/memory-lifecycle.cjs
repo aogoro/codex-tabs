@@ -207,6 +207,9 @@ Object.assign(host, {
   webviewMetaTags() {
     return "";
   },
+  codexTabsUiReadinessMeta() {
+    return "";
+  },
   getChatFontSettings() {
     return {};
   },

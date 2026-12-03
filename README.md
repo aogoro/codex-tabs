@@ -61,6 +61,12 @@ Run these commands from the checkout:
 
 The compatibility checks were exercised on OpenAI Codex **26.1123.91003** and **26.1123.92249** for macOS arm64. For an interface check, open two Codex tabs, choose different conversations, change the conversation in one tab and reload the current window. Each tab should restore its own last conversation. Rename one local conversation to check its tab title. Remote routes preserve their host and query parameters.
 
+## Performance diagnostics
+
+On Codex **26.1123.92249**, you can time the appearance of history rows, the message editor, the model selector and messages after opening a conversation. The measurements distinguish the native sidebar from Codex editor tabs. See the [readiness probe instructions](scripts/ui-readiness/README.md).
+
+Run `node --expose-gc scripts/memory-lifecycle.cjs` to check whether the extension host releases panels, webviews and their listeners after repeated cycles of 1, 5 and 15 tabs. The test runs in an isolated Node process with simulated VS Code and renderer services. Pass `--bundle /path/to/installed/out/extension.js` to exercise the lifecycle methods from a patched 26.1123.92249 host.
+
 ## License
 
 The extension code uses the MIT license. The two blossom icons belong to OpenAI. See [LICENSE](LICENSE).
