@@ -1134,3 +1134,50 @@ test('a manual selection during a pending fallback open prevents saved selection
     await current.controller.ready;
     assert.equal(group.tabs.find(tab => tab.isActive).input.uri.scheme, 'file');
 });
+
+test('fallback selection waits for delayed workbench TabOpen events after successful commands', async t => {
+    const uris = ['late-focus-a','late-focus-b','late-focus-c'].map(owned), saved = snapshot(uris.map(uri => [uri, 1]));
+    saved.tabs[0].active = true;
+    const group = {viewColumn:1, tabs:[]}, requests = [], reveals = [];
+    const current = processFixture(t, state({[WORKSPACE_TABS_KEY]:saved}), [group], {
+        openPanel:async uri => { requests.push(uri); return true; },
+        revealPanel:async (uri, options) => { reveals.push(uri.toString()); assert.equal(options.preserveFocus, true); },
+    });
+    await current.controller.ready;
+    assert.deepEqual(reveals, []);
+    for (const [index, uri] of requests.entries()) {
+        const previous = group.tabs.find(tab => tab.isActive);
+        if (previous) previous.isActive = false;
+        const opened = Object.assign(tab(uri), {group, isActive:true});
+        group.tabs.push(opened);
+        current.event({opened:[opened]});
+        if (previous) current.event({changed:[previous]});
+        current.event({changed:[opened]});
+        await new Promise(setImmediate);
+        assert.equal(reveals.length, index === requests.length - 1 ? 1 : 0);
+    }
+    assert.deepEqual(reveals, [uris[0].toString()]);
+});
+
+test('manual selection cancels a saved selection waiting for late native tab models', async t => {
+    const uris = ['late-user-a','late-user-b'].map(owned), saved = snapshot(uris.map(uri => [uri, 1]));
+    saved.tabs[0].active = true;
+    const group = {viewColumn:1, tabs:[]};
+    const current = processFixture(t, state({[WORKSPACE_TABS_KEY]:saved}), [group], {
+        openPanel:async () => true,
+        revealPanel:() => assert.fail('a late model must not restore the superseded saved selection'),
+    });
+    await current.controller.ready;
+    const first = Object.assign(tab(uris[0]), {group, isActive:true});
+    group.tabs.push(first);
+    current.event({opened:[first]});
+    first.isActive = false;
+    const file = {group, isActive:true, input:{uri:h.uri('/file').with({scheme:'file'})}};
+    group.tabs.push(file);
+    current.event({changed:[first, file]});
+    const late = Object.assign(tab(uris[1]), {group, isActive:false});
+    group.tabs.push(late);
+    current.event({opened:[late]});
+    await new Promise(setImmediate);
+    assert.equal(file.isActive, true);
+});
