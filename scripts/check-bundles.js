@@ -3,10 +3,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const targets = require('../lib/targets');
+const rspackBuild = require('../lib/bundles-1201');
 const { draftIdentityApplied, retainedDraftLookupUsesComposerKey } = require('../lib/draft-identity');
 const { snapshot } = require('../lib/patch-engine');
 
 function locateBundles(dir) {
+    if (targets.readCodexVersion(dir) === rspackBuild.version) return rspackBuild.locate(dir);
     const assets = path.join(dir, 'webview', 'assets');
     const { io } = snapshot();
     return targets.withSnapshot(io, () => {
@@ -35,7 +37,10 @@ function checkBundles(files, wrapperPath) {
     const table = read(files.table);
     const history = host.split('case"navigate-in-current-editor-tab":')[1]?.split('case"navigate-in-new-editor-tab":')[0] || '';
     const wrapper = read(wrapperPath);
-    const probeSupported = targets.readCodexVersion(path.dirname(path.dirname(files.host))) === '26.1123.92249';
+    const version = targets.readCodexVersion(path.dirname(path.dirname(files.host)));
+    const probeSupported = version === '26.1123.92249';
+    const routing = version === rspackBuild.version ? require('../lib/renderer-1201').checkRouting(files) : null;
+    const drafts = version === rspackBuild.version ? require('../lib/drafts-1201').checkDrafts(files) : null;
     const command = wrapper.slice(wrapper.indexOf('async function openCodexTab('), wrapper.indexOf('async function addToThread'));
     return {
         separateHomeDocuments: wrapper.includes("Uri.file('/Codex')") && wrapper.includes('codexOpen=')
@@ -51,14 +56,14 @@ function checkBundles(files, wrapperPath) {
             && host.includes('codexTabsManageDrafts(options')
             && host.includes('archive.update(before,')
             && host.includes('state:archive.snapshot(') && host.includes('value:archive.decorate(')
-            && table.includes('/*codex-tabs-owned-draft-limits-v1*/'),
+            && (drafts?.archivedDrafts ?? table.includes('/*codex-tabs-owned-draft-limits-v1*/')),
         documentDrafts: host.includes('<meta name="codex-tabs-draft-identity"')
-            && draftIdentityApplied(route, 'composer') && draftIdentityApplied(table, 'chatgpt')
-            && retainedDraftLookupUsesComposerKey(route, table, path.basename(files.route)),
+            && (drafts?.documentDrafts ?? (draftIdentityApplied(route, 'composer') && draftIdentityApplied(table, 'chatgpt')
+            && retainedDraftLookupUsesComposerKey(route, table, path.basename(files.route)))),
         dynamicPanelLabels: host.includes('registerCommand("codexTabs.openDocument",') && host.includes('window.createWebviewPanel(type, "Codex"') && host.includes('panel.iconPath = {id:"codex-tabs-title-only"}'),
-        homeRoute: targets.routeHomeKindApplied(route, read(files.predicate), path.dirname(files.route)),
-        homeRouteTable: table.includes('path:`/Codex`'),
-        historyDispatch: /\.dispatchMessage\(`navigate-in-current-editor-tab`/.test(read(files.navigate)),
+        homeRoute: routing?.homeRoute ?? targets.routeHomeKindApplied(route, read(files.predicate), path.dirname(files.route)),
+        homeRouteTable: routing?.homeRouteTable ?? table.includes('path:`/Codex`'),
+        historyDispatch: routing?.historyDispatch ?? /\.dispatchMessage\(`navigate-in-current-editor-tab`/.test(read(files.navigate)),
         historyInSourcePanel: history.includes('findPanelByWebview') && history.includes('sendMessageToPanel') && history.includes('codexTabsSetRoute'),
         uiReadiness: !probeSupported || host.includes('codexTabsUiReadinessMeta(view, role, started)')
             && /this\.webviewMetaTags\(([\w$]+)\)\+this\.codexTabsUiReadinessMeta\(\1,/.test(host)
@@ -66,10 +71,10 @@ function checkBundles(files, wrapperPath) {
             && host.includes('case"codex-tabs-ui-readiness":')
             && route.includes('function __codexTabsUiReadinessV1(')
             && /__codexTabsUiReadinessV1\([\w$]+\);[\w$]+\.dispatchMessage\(`codex-tabs-route-changed`/.test(route),
-        routeBridge: route.includes('__codexTabsRouteBridgeV3') && route.includes('dispatchMessage(`codex-tabs-route-changed`'),
+        routeBridge: routing?.routeBridge ?? (route.includes('__codexTabsRouteBridgeV3') && route.includes('dispatchMessage(`codex-tabs-route-changed`')),
         restoredRoute: host.includes('codexTabsKey:__tabsKey') && host.includes('codexTabsSetRoute('),
-        renderedTitle: read(files.title).includes('function __codexTabsUseTitleRoute()')
-            && route.includes('document.__codexTabsDocumentTitle') && host.includes('case"codex-tabs-rendered-title":'),
+        renderedTitle: (routing?.renderedTitle ?? (read(files.title).includes('function __codexTabsUseTitleRoute()')
+            && route.includes('document.__codexTabsDocumentTitle'))) && host.includes('case"codex-tabs-rendered-title":'),
         titleNotification: host.includes('this.codexTabsNameUpdated(') && host.includes('"thread/name/updated"'),
         scopedSelection: targets.tracksFocusedPanel(host) && host.includes('.sendMessageToPanel(__codexTabsScopedSelection,{type:"add-context-file"'),
         panelIcon: targets.panelIconOnResolve(host) && targets.panelIconOnCreate(host),

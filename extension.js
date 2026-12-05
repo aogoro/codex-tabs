@@ -14,6 +14,7 @@ const path = require('path');
 const { wrap } = require('node:module');
 const { Script } = require('node:vm');
 const targets = require('./lib/targets');
+const rspackBuild = require('./lib/bundles-1201');
 const { createWorkspaceTabs, WORKSPACE_TABS_KEY, OPEN_PANEL, PANEL_PREFIX, validEntries, isOwnedUri } = require('./lib/workspace-tabs');
 
 const draftIdentity = require('./lib/draft-identity');
@@ -34,9 +35,9 @@ const REPATCH_DEBOUNCE_MS = 3000;
 function hostMessageCase(content, name, body) {
     const anchor = 'case"navigate-in-new-editor-tab":';
     const index = content.indexOf(anchor);
-    const matches = [...content.slice(0, index).matchAll(/async handleMessage\(([\w$]+),([\w$]+)\)\{switch\(\2\.type\)\{/g)];
+    const matches = [...content.slice(0, index).matchAll(/async handleMessage\(([\w$]+),([\w$]+)\)\{/g)];
     const params = matches.at(-1);
-    if (index < 0 || !params) return null;
+    if (index < 0 || !params || !content.slice(params.index, index).includes(`switch(${params[2]}.type){`)) return null;
     return `case"${name}":{const __tabsView=${params[1]},__tabsEvent=${params[2]};{${body}}break}`;
 }
 
@@ -448,7 +449,6 @@ function discoverHost(content) {
     return {
         ns:           m(`(${ID})\\.window\\.createWebviewPanel`),
         titleFn:      m(`function (${ID})\\([^)]*\\)\\{return [^}]*\\.substring\\(0,`),
-        titleDefault: m(`title\\?\\?(${ID}),\\{viewColumn:`),
         // The route uri builder. `[^{}]*` tolerates statements before the
         // return — Codex 26.803 splits the query string off the path first —
         // and the `.with({scheme:` tail is what separates it from the several
@@ -797,8 +797,8 @@ function patchRouteHome(assetsDir, report) {
     ], report);
 }
 
-function patchHistoryNavigation(assetsDir, extensionPath, ids, report) {
-    const navigateFile = targets.findNavigateFile(assetsDir);
+function patchHistoryNavigation(assetsDir, extensionPath, ids, report, hostOnly = false) {
+    const navigateFile = hostOnly ? null : targets.findNavigateFile(assetsDir);
     const navigatePath = navigateFile ? path.join(assetsDir, navigateFile) : null;
 
     return applyPatchGroup([
@@ -839,7 +839,7 @@ function patchHistoryNavigation(assetsDir, extensionPath, ids, report) {
                 return replaceLiteral(content, 'case"navigate-in-new-editor-tab":', handler + 'case"navigate-in-new-editor-tab":');
             },
         },
-    ], report);
+    ].filter(spec => !hostOnly || spec.file === extensionPath), report);
 }
 
 function patchPanelLifecycle(extensionPath, ids, report) {
@@ -950,13 +950,15 @@ function patchPanelLifecycle(extensionPath, ids, report) {
             required: false,
             marker: null,
             verify(content) {
-                const cwpIdx = content.indexOf(ids.ns + '.window.createWebviewPanel');
+                const nativePanel = content.search(/(?:async )?createEditorPanel\([^)]*\)\{/);
+                const cwpIdx = nativePanel < 0 ? -1 : content.indexOf(ids.ns + '.window.createWebviewPanel', nativePanel);
                 if (cwpIdx === -1) return false;
                 const afterCwp = content.slice(cwpIdx, cwpIdx + 800);
                 return afterCwp.includes('"blossom-black.svg"');
             },
             transform(content) {
-                const cwpIdx = content.indexOf(ids.ns + '.window.createWebviewPanel');
+                const nativePanel = content.search(/(?:async )?createEditorPanel\([^)]*\)\{/);
+                const cwpIdx = nativePanel < 0 ? -1 : content.indexOf(ids.ns + '.window.createWebviewPanel', nativePanel);
                 if (cwpIdx === -1) return null;
                 const insertBefore = 'return this.editorPanels.set(';
                 const insertIdx = content.indexOf(insertBefore, cwpIdx);
@@ -1052,13 +1054,13 @@ function patchUiReadiness(assetsDir, extensionPath, ids, report) {
     ], report);
 }
 
-function patchTabTitles(assetsDir, extensionPath, ids, report) {
-    const routeFile = targets.findRouteAssetFile(assetsDir);
+function patchTabTitles(assetsDir, extensionPath, ids, report, hostOnly = false) {
+    const routeFile = hostOnly ? null : targets.findRouteAssetFile(assetsDir);
     const routePath = routeFile ? path.join(assetsDir, routeFile) : null;
-    const navigateFile = targets.findNavigateFile(assetsDir);
+    const navigateFile = hostOnly ? null : targets.findNavigateFile(assetsDir);
     const navigate = navigateFile ? fs.readFileSync(path.join(assetsDir, navigateFile), 'utf8') : null;
     const bus = targets.messageBusImport(navigate);
-    const titleFile = targets.findFileByPrefix(assetsDir, 'document-title-', '.js');
+    const titleFile = hostOnly ? null : targets.findFileByPrefix(assetsDir, 'document-title-', '.js');
     return applyPatchGroup([
         {
             id: 'renderer-conversation-title', file: titleFile && path.join(assetsDir, titleFile),
@@ -1204,7 +1206,7 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 if (!dispose) return null;
                 method = replaceLiteral(method, dispose[0], `this.registerOnDidDisposeForWebviewPanel(${dispose[2]},${dispose[1]})`);
                 const tail = method.indexOf('&&(async()=>');
-                if (tail < 0 || !method.includes('this.previewLoader.fetchConversationPreviews()')) return null;
+                if (tail < 0 || !/this\.previewLoader\.fetchConversationPreviews\(\)|await [\w$]+\(this\.codexMcpConnection,/.test(method.slice(tail))) return null;
                 const tailStart = method.lastIndexOf(',', tail);
                 method = method.slice(0, tailStart) + '}';
                 const summaryStart = method.indexOf(`if(${summaryMatch[2]}!=null&&(${route}.hostId??"local")==="local")try{`);
@@ -1259,7 +1261,7 @@ function patchTabTitles(assetsDir, extensionPath, ids, report) {
                 return match ? replaceLiteral(content, match[0], match[0] + `this.codexTabsNameUpdated(${match[2]},${match[3]},"local");`) : null;
             },
         },
-    ], report);
+    ].filter(spec => !hostOnly || spec.file === extensionPath), report);
 }
 
 function patchScopedSelection(extensionPath, report) {
@@ -1297,6 +1299,11 @@ function patchScopedSelection(extensionPath, report) {
             id: 'host-track-selection-panel', file: extensionPath,
             verify: targets.tracksFocusedPanel,
             transform(content) {
+                // 26.1201 resolves focus from the source webview inside the native
+                // view-focused message instead of a dedicated setter.
+                const focused = /case"view-focused":\{this\.focusedView=this\.getFocusedChat\(([\w$]+)\)\?\?this\.focusedView;break\}/.exec(content);
+                if (focused) return replaceLiteral(content, focused[0],
+                    focused[0].replace(';break}', ';if(this.focusedView?.kind==="panel")this.codexTabsLastPanel=this.focusedView.panel;break}'));
                 const start = content.indexOf('setFocusedViewForWebview(');
                 if (start < 0) return null;
                 const end = findBraceSpanEnd(content, content.indexOf('{', start));
@@ -1308,6 +1315,19 @@ function patchScopedSelection(extensionPath, report) {
             },
         },
     ], report);
+}
+
+// The December build splits renderer changes from the stable native provider.
+// Reuse the same host specs, without consulting renderer asset discovery.
+function patchHost1201(assetsDir, extensionPath, ids, report) {
+    patchHistoryNavigation(assetsDir, extensionPath, ids, report, true);
+    patchPanelLifecycle(extensionPath, ids, report);
+    patchTabTitles(assetsDir, extensionPath, ids, report, true);
+    applyPatchGroup([{
+        id: 'host-document-draft-archive', file: extensionPath,
+        marker: '/*codex-tabs-draft-archive-v1*/', transform: patchDraftArchiveHost,
+    }], report);
+    patchScopedSelection(extensionPath, report);
 }
 
 // --- Main ---
@@ -1326,6 +1346,13 @@ function buildPatches(codexDir, io, report) {
             const extensionPath = path.join(codexDir, 'out', 'extension.js');
             const host = fs.readFileSync(extensionPath, 'utf8');
             const ids = requireDiscovery(discoverHost(host), 'host');
+            if (report.codexVersion === rspackBuild.version) {
+                const files = rspackBuild.locate(codexDir);
+                patchHost1201(assetsDir, extensionPath, ids, report);
+                require('./lib/renderer-1201').patchRouting(assetsDir, applyPatchGroup, report, io, files);
+                require('./lib/drafts-1201').patchDrafts(assetsDir, applyPatchGroup, report, io, files);
+                return;
+            }
             patchRouteHome(assetsDir, report);
             patchHistoryNavigation(assetsDir, extensionPath, ids, report);
             patchPanelLifecycle(extensionPath, ids, report);
@@ -1855,4 +1882,4 @@ function deactivate() {
     return pending;
 }
 
-module.exports = { activate, deactivate, planPatches, patchCodex };
+module.exports = { activate, deactivate, planPatches, patchCodex, patchHost1201 };
