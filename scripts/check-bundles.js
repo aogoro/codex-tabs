@@ -8,7 +8,8 @@ const { draftIdentityApplied, retainedDraftLookupUsesComposerKey } = require('..
 const { snapshot } = require('../lib/patch-engine');
 
 function locateBundles(dir) {
-    if (targets.readCodexVersion(dir) === rspackBuild.version) return rspackBuild.locate(dir);
+    const build = rspackBuild.forVersion(targets.readCodexVersion(dir));
+    if (build) return rspackBuild.locate(dir, build);
     const assets = path.join(dir, 'webview', 'assets');
     const { io } = snapshot();
     return targets.withSnapshot(io, () => {
@@ -39,8 +40,9 @@ function checkBundles(files, wrapperPath) {
     const wrapper = read(wrapperPath);
     const version = targets.readCodexVersion(path.dirname(path.dirname(files.host)));
     const probeSupported = version === '26.1123.92249';
-    const routing = version === rspackBuild.version ? require('../lib/renderer-1201').checkRouting(files) : null;
-    const drafts = version === rspackBuild.version ? require('../lib/drafts-1201').checkDrafts(files) : null;
+    const rspack = rspackBuild.forVersion(version);
+    const routing = rspack ? require('../lib/renderer-1201').checkRouting(files) : null;
+    const drafts = rspack ? require('../lib/drafts-1201').checkDrafts(files) : null;
     const command = wrapper.slice(wrapper.indexOf('async function openCodexTab('), wrapper.indexOf('async function addToThread'));
     return {
         separateHomeDocuments: wrapper.includes("Uri.file('/Codex')") && wrapper.includes('codexOpen=')
