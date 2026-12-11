@@ -60,3 +60,18 @@ test('1201 renderer limits retain owned drafts and keep stock entry and byte lim
     assert.equal(result.stock, undefined);
     assert.throws(() => spec.transform(code.replace('function __codexTabsDraftOwner', 'function broken')), /Partial/);
 });
+
+test('split renderer limits preserve owned drafts and refuse helpers on different records', () => {
+    const split = 'function reduce(d,t){let u=t.maxEntries;return null!=u&&function(e,t,n){let r=Object.keys(e),a=Math.max(0,r.length-t);for(let t of r.slice(0,a))delete e[t]}(d,u,null),null!=t.maxBytes&&function(e,t){let n=2;for(let[r,a]of Object.entries(e).reverse()){let i=new TextEncoder().encode(JSON.stringify({[r]:a})).byteLength-2;if(n+i>t)delete e[r];else n+=i}}(d,t.maxBytes),d}';
+    const spec = specs()[2];
+    const code = spec.transform(split);
+    assert.equal(spec.transform(code), code);
+    const owned = 'codex-tabs-home-v1:["A"]:home';
+    const context = run(code);
+    for (const limits of [{ maxEntries: 0 }, { maxBytes: 2 }]) {
+        const record = context.reduce({ stock: 'old', [owned]: 'draft' }, limits);
+        assert.equal(record.stock, undefined);
+        assert.equal(record[owned], 'draft');
+    }
+    assert.throws(() => spec.transform(split.replace('(d,t.maxBytes)', '(other,t.maxBytes)')), /different records/);
+});

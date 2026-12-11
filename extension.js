@@ -1346,11 +1346,10 @@ function buildPatches(codexDir, io, report) {
             const extensionPath = path.join(codexDir, 'out', 'extension.js');
             const host = fs.readFileSync(extensionPath, 'utf8');
             const ids = requireDiscovery(discoverHost(host), 'host');
-            const build = rspackBuild.forVersion(report.codexVersion);
-            if (build) {
-                const files = rspackBuild.locate(codexDir, build);
+            const files = rspackBuild.locate(codexDir, io);
+            if (files) {
                 patchHost1201(assetsDir, extensionPath, ids, report);
-                require('./lib/renderer-1201').patchRouting(applyPatchGroup, report, files, build.scopeModule);
+                require('./lib/renderer-1201').patchRouting(applyPatchGroup, report, files, io);
                 require('./lib/drafts-1201').patchDrafts(assetsDir, applyPatchGroup, report, io, files);
                 return;
             }

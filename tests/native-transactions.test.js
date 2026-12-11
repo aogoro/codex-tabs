@@ -953,6 +953,18 @@ test('asset inventory observes an in-place edit even when size and mtime are res
     assert.notDeepEqual(after, before);
 });
 
+test('asset inventory detects changes to unowned async chunks during Rspack discovery', t => {
+    const f = installation(t);
+    const dir = path.join(f.dir, 'webview/assets/async');
+    fs.mkdirSync(dir);
+    const file = path.join(dir, '1234.ab.js');
+    fs.writeFileSync(file, '// initial');
+    const before = engine.assetInventory(f.dir);
+    fs.writeFileSync(file, '// updated');
+    assert.notDeepEqual(engine.assetInventory(f.dir), before);
+    assert.ok(before.some(([name]) => name === 'async/1234.ab.js'));
+});
+
 test('fast verification rejects a manifest replaced after its first read', t => {
     const f = installation(t);
     h.load().api.patchCodex(f.dir);
