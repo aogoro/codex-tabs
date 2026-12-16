@@ -1277,13 +1277,19 @@ function patchScopedSelection(extensionPath, report) {
                 const original = content.slice(...span);
                 const provider = /^function [\w$]+\(([\w$]+)\)/.exec(original)?.[1];
                 if (!provider) return null;
-                const call = new RegExp(`([\\w$]+)\\(${escapeRegExp(provider)},([\\w$]+),\\{startLine:[\\w$]+,endLine:[\\w$]+\\}\\)`).exec(original);
-                if (!call) return null;
-                const helperSpan = findFunctionSpan(content, call[1]);
+                const call = /([\w$]+)\(([\w$]+),[\w$]+,\{startLine:[\w$]+,endLine:[\w$]+\}\)/.exec(original)
+                    ?? /([\w$]+)\(([\w$]+),[\w$]+\.document\.uri,\{startLine:([\w$]+)\.line\+1,endLine:([\w$]+)\.character===0&&\4\.line>\3\.line\?\4\.line:\4\.line\+1\}\)/.exec(original);
+                if (!call || call[2] !== provider) return null;
+                // 26.1212 destructures the URI in the parameter list. Match
+                // the complete inline helper before using the brace scanner.
+                const inline = /function ([\w$]+)\(([\w$]+),\{fsPath:([\w$]+)\},([\w$]+)\)\{await [\w$]+\(\),\2\.addContextFile\(\{label:[\w$]+\.basename\(\3\),path:\3,fsPath:\3,\.\.\.\4\}\)\}/y;
+                inline.lastIndex = content.indexOf('function ' + call[1] + '(');
+                const match = inline.exec(content);
+                const helperSpan = match && match[1] === call[1] ? [match.index, inline.lastIndex] : findFunctionSpan(content, call[1]);
                 if (!helperSpan) return null;
                 const helper = content.slice(...helperSpan);
-                const params = /^function [\w$]+\(([\w$,]+)\)/.exec(helper)?.[1];
-                const deliver = /await ([\w$]+)\(\),([\w$]+)\.addContextFile\(([\w$]+)\)/.exec(helper);
+                const params = /^function [\w$]+\(([^)]+)\)/.exec(helper)?.[1];
+                const deliver = /await ([\w$]+)\(\),([\w$]+)\.addContextFile\(([\w$]+|\{[^{}]+\})\)/.exec(helper);
                 if (!params || !deliver) return null;
                 let selected = original.replace(`(${provider})`, `(${provider},__tabsOptions)`);
                 selected = replaceLiteral(selected, call[0], call[0].slice(0, -1) + `,__tabsOptions?.codexTabsKeepEditor===true?${provider}.codexTabsLastPanel:undefined)`);

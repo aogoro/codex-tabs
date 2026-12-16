@@ -107,3 +107,59 @@ test('Rspack discovery finds renamed and co-located chunks and rejects ambiguous
     fs.writeFileSync(path.join(asyncDir, '10.aa.js'), route);
     assert.throws(() => locate(dir), /Ambiguous Codex Rspack chunk: route/);
 });
+
+const directRoute = route.replace('VJ:function', 'G:routeScope,Q:function(){},V:function')
+    .replace('n.d(t,', 'let routeScope=d.z("RouteScope",{});n.d(t,')
+    .replace('var d=n("Q840"),p=n("zd8w");', 'var d=n("fo2r"),p=n("AVZA"),f=n("router");')
+    .replace(/let ev=.*?;return null/, 'let ev=0,ey=d.g(W.u),eb=0,e_=f.YW(),ew=f.Ic(),eI=1;let event=(0,p.useEffectEvent)(noop),ref=(0,p.useRef)(null);return null')
+    .replace('.O1.dispatchMessage', '.O.dispatchMessage');
+
+test('1212 direct calls propagate the source route, rendered title and history navigation', t => {
+    const { files, apply } = fixture(t);
+    fs.writeFileSync(files.route, directRoute);
+    fs.writeFileSync(files.table, table.replace('f.qh', 'f.Z'));
+    assert.equal(patchRouting(apply, {}, files), true);
+    assert.equal(patchRouting(apply, {}, files), false);
+    assert.ok(Object.values(checkRouting(files)).every(Boolean));
+    assert.ok(fs.readFileSync(files.table, 'utf8').includes('f.Z,{path:"/Codex"}'));
+
+    const messages = [], effects = [], document = new EventTarget();
+    const scope = {}, location = { pathname: '/local/abc', search: '?hostId=ssh' };
+    const imports = {
+        fo2r: { g: key => { assert.equal(key, scope); return { value: location }; } },
+        AVZA: { useEffect: fn => effects.push(fn), useEffectEvent() {}, useRef() {} },
+        router: { YW: () => location, Ic() {} },
+        TL6G: { O: { dispatchMessage: (type, detail) => messages.push([type, detail.path, detail.title]) } },
+    };
+    const load = id => imports[id];
+    load.d = (target, _, values) => Object.assign(target, values);
+    const context = { document, d: { z: () => scope }, W: { u: scope }, noop() {}, o: { c: () => [] }, Event, r: {}, g: '/local/next', m: { a: '/' } };
+    const modules = file => vm.runInNewContext(fs.readFileSync(file, 'utf8') + 'modules', { ...context });
+    const navigation = modules(files.route);
+    const exported = factory => { const result = {}; factory({}, result, load); return result; };
+    imports.tSEg = exported(navigation.tSEg);
+    assert.equal(imports.tSEg.V({ pathname: '/Codex' }).routeKind, 'home');
+    exported(navigation.F2d0).L();
+    const unsubscribe = effects.shift()();
+    exported(modules(files.title).GKsW).Q({ title: 'Thread' });
+    const cleanup = effects.shift()();
+    exported(navigation.Bc5r);
+    assert.deepEqual(messages, [
+        ['codex-tabs-route-changed', '/local/abc?hostId=ssh', undefined],
+        ['codex-tabs-rendered-title', '/local/abc?hostId=ssh', 'Thread'],
+        ['navigate-in-current-editor-tab', '/local/next', undefined],
+    ]);
+    unsubscribe();
+    document.dispatchEvent(new Event('codex-tabs-document-title'));
+    assert.equal(messages.length, 3);
+    cleanup();
+});
+
+test('1212 rejects mismatched scope and message exports before applying patches', t => {
+    const { files, apply } = fixture(t);
+    for (const broken of [directRoute.replace('G:routeScope', 'G:other'), directRoute.replace('.O.dispatch', '.O1.dispatch')]) {
+        fs.writeFileSync(files.route, broken);
+        assert.throws(() => patchRouting(apply, {}, files), /export/);
+        assert.equal(fs.readFileSync(files.route, 'utf8'), broken);
+    }
+});

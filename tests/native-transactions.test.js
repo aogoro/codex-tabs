@@ -36,8 +36,8 @@ function tree(dir) {
         .map(file => [file, fs.readFileSync(path.join(dir, file), 'utf8')]));
 }
 
-function patchedHost(t) {
-    const f = installation(t);
+function patchedHost(t, source) {
+    const f = installation(t, source);
     const { api } = h.load();
     const report = api.patchCodex(f.dir);
     assert.deepEqual(Array.from(report.skipped), []);
@@ -574,6 +574,32 @@ test('scoped selection reaches the last native editor panel without focusing the
     assert.equal(calls[0].message.file.endLine, 5);
     assert.equal(calls[0].message.file.path, path.join(dir, 'example.js'));
     assert.equal(host.focusedView.kind, 'sidebar');
+});
+
+test('1212 inline selection preserves the file, exclusive end line and native fallback', async t => {
+    const source = h.host.slice(0, h.host.indexOf('function Gqe('))
+        + 'function Gqe(e){let t=v.window.activeTextEditor,{start:r,end:n}=t.selection;return Hqe(e,t.document.uri,{startLine:r.line+1,endLine:n.character===0&&n.line>r.line?n.line:n.line+1})}'
+        + 'async function Hqe(e,{fsPath:t},r){await Is(),e.addContextFile({label:Wqe.basename(t),path:t,fsPath:t,...r})}';
+    const { instance: host, context, calls } = patchedHost(t, source);
+    const target = panel();
+    host.editorPanels.set(target, {});
+    host.setFocusedViewForWebview(target.webview);
+    let focused = 0, delivered;
+    context.Is = async () => { focused++; };
+    context.Wqe = path;
+    context.v.window.activeTextEditor = {
+        document: { uri: { fsPath: '/tmp/test.js' } },
+        selection: { start: { line: 2 }, end: { line: 5, character: 0 } },
+    };
+    const select = vm.runInContext('Gqe', context);
+    await select(host, { codexTabsKeepEditor: true });
+    assert.equal(focused, 0);
+    assert.equal(calls[0].panel, target);
+    assert.deepEqual({ ...calls[0].message.file }, { label: 'test.js', path: '/tmp/test.js', fsPath: '/tmp/test.js', startLine: 3, endLine: 5 });
+    host.addContextFile = file => { delivered = file; };
+    await select(host);
+    assert.equal(focused, 1);
+    assert.deepEqual(delivered, calls[0].message.file);
 });
 
 test('the regular native selection command preserves its sidebar behavior', async t => {
