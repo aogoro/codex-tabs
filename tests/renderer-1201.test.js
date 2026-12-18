@@ -155,9 +155,24 @@ test('1212 direct calls propagate the source route, rendered title and history n
     cleanup();
 });
 
-test('1212 rejects mismatched scope and message exports before applying patches', t => {
+const route1215 = directRoute.replace('G:routeScope,Q:', 'G:routeScope,N:function(e,t){return e},Q:');
+
+test('1215 accepts the extra export after RouteScope and keeps the title hook bound to G', t => {
     const { files, apply } = fixture(t);
-    for (const broken of [directRoute.replace('G:routeScope', 'G:other'), directRoute.replace('.O.dispatch', '.O1.dispatch')]) {
+    fs.writeFileSync(files.route, route1215);
+    assert.equal(patchRouting(apply, {}, files), true);
+    assert.ok(fs.readFileSync(files.title, 'utf8').includes('n("tSEg").G)'));
+    assert.equal(patchRouting(apply, {}, files), false);
+});
+
+test('direct calls reject mismatched scope and message exports before applying patches', t => {
+    const { files, apply } = fixture(t);
+    for (const broken of [
+        directRoute.replace('G:routeScope', 'G:other'),
+        directRoute.replace('.O.dispatch', '.O1.dispatch'),
+        route1215.replace('G:routeScope', 'G:routeScopeOther'),
+        route1215.replace('n.d(t,', 'n.d(other,'),
+    ]) {
         fs.writeFileSync(files.route, broken);
         assert.throws(() => patchRouting(apply, {}, files), /export/);
         assert.equal(fs.readFileSync(files.route, 'utf8'), broken);
