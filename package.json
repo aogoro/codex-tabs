@@ -26,6 +26,17 @@
     "test": "node --test tests/*.test.js"
   },
   "contributes": {
+    "configuration": {
+      "title": "Codex Tabs",
+      "properties": {
+        "codexTabs.keepUnansweredQuestions": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "Keep unanswered Codex questions open and mark their tabs until answered or skipped. Reload the window after changing this setting."
+        }
+      }
+    },
     "commands": [
       {
         "command": "codexNewTab.home",

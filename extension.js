@@ -80,7 +80,17 @@ function titleCases(content, ids) {
             this.codexTabsPresent(panel, entry.initialRoute, entry.codexTabsThread, __tabsEvent.title);
         }
     `);
-    return routeCase && titleCase ? routeCase + titleCase : null;
+    const questionCase = hostMessageCase(content, 'codex-tabs-questions', `
+        const panel = this.findPanelByWebview(__tabsView);
+        const entry = this.editorPanels.get(panel);
+        if (entry?.codexTabsThread && entry.codexTabsThread === __tabsEvent.threadId
+            && entry.codexTabsHost === __tabsEvent.hostId && typeof __tabsEvent.pending === "boolean") {
+            entry.codexTabsPending = __tabsEvent.pending;
+            this.codexTabsPresent(panel, entry.initialRoute, entry.codexTabsThread, entry.codexTabsLabel);
+            void this.codexTabsStoreRoute(entry);
+        }
+    `);
+    return routeCase && titleCase && questionCase ? routeCase + titleCase + questionCase : null;
 }
 
 // Embedded in the native provider: each custom document keeps its own route.
@@ -254,7 +264,7 @@ function codexTabsMethods(ids) {
             const saved = await this.globalState.getStored("codex-tabs.route.v2:" + uriKey);
             if (record.closed) return false;
             const path = typeof saved?.path === "string" ? saved.path : uri.path;
-            this.codexTabsPresent(panel, path, saved?.conversationId, saved?.title);
+            this.codexTabsPresent(panel, path, saved?.conversationId, saved?.title, saved?.pending);
             listeners.push(panel.webview.onDidReceiveMessage(message=>{
                 if (message?.type === "codex-tabs-bootstrap-mounted") { mounted = true; schedule(); }
                 if (message?.type === "codex-tabs-bootstrap-retry" && !record.closed) {
@@ -275,7 +285,7 @@ function codexTabsMethods(ids) {
     codexTabsPreview(text) {
         return typeof text === "string" ? text.trim().split(/\\r?\\n/, 1)[0].slice(0, 120) : undefined;
     }
-    codexTabsPresent(panel, route, id, label) {
+    codexTabsPresent(panel, route, id, label, restoredPending) {
         if (panel.viewType && !panel.viewType.startsWith(${JSON.stringify(PANEL_PREFIX)})
             && panel.viewType !== "chatgpt.conversationEditor") return;
         const chat = id || ["/local/", "/remote/", "/c/", "/ca/", "/client/"].some(prefix=>route?.startsWith(prefix));
@@ -284,8 +294,9 @@ function codexTabsMethods(ids) {
         if (chat && !active) panel.iconPath = {id:"codex-tabs-title-only"};
         if (!chat && (active || !panel.iconPath)) panel.iconPath = ${makeIconPath(ids.ns)};
         const title = typeof label === "string" && label.replace(/\\s+/g," ").trim();
-        panel.title = chat ? title || "Conversation" : "Codex";
         const entry = this.editorPanels.get(panel);
+        const pending = (entry?.codexTabsPending ?? restoredPending) === true && ${ids.ns}.workspace?.getConfiguration("codexTabs").get("keepUnansweredQuestions",true);
+        panel.title = chat ? (pending ? "❓ " : "") + (title || "Conversation") : "Codex";
         if (chat && title && entry?.initialRoute === route && entry.codexTabsLabel !== title) {
             entry.codexTabsLabel = title;
             void this.codexTabsStoreRoute(entry);
@@ -295,6 +306,7 @@ function codexTabsMethods(ids) {
         if (!entry.codexTabsKey) return;
         const value = {path:entry.initialRoute, conversationId:entry.codexTabsThread, hostId:entry.codexTabsHost};
         if (entry.codexTabsLabel) value.title = entry.codexTabsLabel;
+        if (entry.codexTabsPending) value.pending = true;
         const signature = JSON.stringify(value);
         if (entry.codexTabsStored === signature) return entry.codexTabsRouteWrite;
         entry.codexTabsStored = signature;
@@ -311,6 +323,7 @@ function codexTabsMethods(ids) {
         const entry = this.editorPanels.get(panel);
         if (!entry || typeof route !== "string" || !route.startsWith("/")) return;
         if (entry.initialRoute === route && entry.codexTabsThread === id && entry.codexTabsHost === hostId) return;
+        if (entry.codexTabsThread !== id || entry.codexTabsHost !== hostId) entry.codexTabsPending = false;
         entry.codexTabsLabel = entry.codexTabsThread === id && id && entry.codexTabsHost === hostId ? entry.codexTabsLabel : undefined;
         entry.initialRoute = route;
         entry.codexTabsThread = id;
@@ -1191,9 +1204,9 @@ function patchTabTitles(assetsDir, extensionPath, ids, report, hostOnly = false)
                 const found = parse.exec(method);
                 if (!found) return null;
                 const route = found[1];
-                const init = `this.codexTabsWatchClosedTabs();const __tabsKey="codex-tabs.route.v2:"+${doc}.uri.toString();let ${route}=${ids.parserFn}(${doc}.uri);const __saved=await this.globalState.getStored(__tabsKey);if(${token}?.isCancellationRequested)return;if(${panel}.webview)(this.codexTabsPanelsByView??=new WeakMap()).set(${panel}.webview,${panel});if(__saved&&typeof __saved.path==="string"){const __restored=${ids.parserFn}(${doc}.uri.with({path:__saved.path.split("?")[0],query:__saved.path.includes("?")?__saved.path.slice(__saved.path.indexOf("?")+1):""}));if(__restored)${route}=__restored;}this.codexTabsPresent(${panel},${route}?.path,${route}?.conversationId,__saved?.title??${route}?.routeLabel);`;
+                const init = `this.codexTabsWatchClosedTabs();const __tabsKey="codex-tabs.route.v2:"+${doc}.uri.toString();let ${route}=${ids.parserFn}(${doc}.uri);const __saved=await this.globalState.getStored(__tabsKey);if(${token}?.isCancellationRequested)return;if(${panel}.webview)(this.codexTabsPanelsByView??=new WeakMap()).set(${panel}.webview,${panel});if(__saved&&typeof __saved.path==="string"){const __restored=${ids.parserFn}(${doc}.uri.with({path:__saved.path.split("?")[0],query:__saved.path.includes("?")?__saved.path.slice(__saved.path.indexOf("?")+1):""}));if(__restored)${route}=__restored;}this.codexTabsPresent(${panel},${route}?.path,${route}?.conversationId,__saved?.title??${route}?.routeLabel,__saved?.pending);`;
                 method = replaceLiteral(method, found[0], init);
-                method = replaceLiteral(method, `initialRoute:${route}.path`, `initialRoute:${route}.path,codexTabsKey:__tabsKey,codexTabsDocumentId:${doc}.uri.path==="/Codex"?new URLSearchParams(${doc}.uri.query).get("codexOpen"):undefined,codexTabsThread:${route}.conversationId,codexTabsHost:${route}.hostId??"local",codexTabsTitleSequence:0,codexTabsLabel:__saved?.title`);
+                method = replaceLiteral(method, `initialRoute:${route}.path`, `initialRoute:${route}.path,codexTabsKey:__tabsKey,codexTabsDocumentId:${doc}.uri.path==="/Codex"?new URLSearchParams(${doc}.uri.query).get("codexOpen"):undefined,codexTabsThread:${route}.conversationId,codexTabsHost:${route}.hostId??"local",codexTabsTitleSequence:0,codexTabsLabel:__saved?.title,codexTabsPending:__saved?.pending===true`);
                 const summary = /let\{summary:([\w$]+)\}=await this\.codexMcpConnection\.getConversationSummary\(([\w$]+)\);/;
                 const summaryMatch = summary.exec(method);
                 if (!summaryMatch) return null;
@@ -1355,6 +1368,7 @@ function buildPatches(codexDir, io, report) {
             const files = rspackBuild.locate(codexDir, io);
             if (files) {
                 patchHost1201(assetsDir, extensionPath, ids, report);
+                require('./lib/questions').patchQuestions(applyPatchGroup, report, files, ids.ns);
                 require('./lib/renderer-1201').patchRouting(applyPatchGroup, report, files, io);
                 require('./lib/drafts-1201').patchDrafts(assetsDir, applyPatchGroup, report, io, files);
                 return;

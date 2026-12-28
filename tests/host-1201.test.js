@@ -88,3 +88,31 @@ test('1201 focus event scopes selection to that panel and preserves native conte
     await vm.runInContext('Gqe(provider)', f.context);
     assert.equal(fallback, 2);
 });
+
+test('question badge follows the thread, survives rename and never pollutes saved labels', async t => {
+    const { code } = fixture(t);
+    const f = h.runHost(code);
+    f.context.v.workspace = { getConfiguration: () => ({ get: () => true }) };
+    const panel = { webview: {} };
+    const entry = { initialRoute: '/local/a', codexTabsThread: 'a', codexTabsHost: 'local', codexTabsLabel: 'A', codexTabsKey: 'key' };
+    f.instance.editorPanels.set(panel, entry);
+    const send = (pending, threadId = 'a', hostId = 'local') => f.instance.handleMessage(panel.webview,
+        { type: 'codex-tabs-questions', threadId, hostId, pending });
+    await send(true);
+    assert.equal(panel.title, '❓ A');
+    await entry.codexTabsRouteWrite;
+    assert.equal(f.store.get('key').title, 'A');
+    assert.equal(f.store.get('key').pending, true);
+    await f.instance.handleMessage(panel.webview, { type: 'codex-tabs-rendered-title', path: '/local/a', title: 'B' });
+    await send(false, 'b');
+    await send(false, 'a', 'remote');
+    assert.equal(panel.title, '❓ B');
+    await send(false);
+    assert.equal(panel.title, 'B');
+    await entry.codexTabsRouteWrite;
+    assert.equal(f.store.get('key').pending, undefined);
+    await send(true);
+    await f.instance.codexTabsSetRoute(panel, '/Codex', null);
+    assert.equal(panel.title, 'Codex');
+    assert.equal(entry.codexTabsPending, false);
+});

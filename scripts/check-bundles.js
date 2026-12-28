@@ -42,6 +42,8 @@ function checkBundles(files, wrapperPath) {
     const probeSupported = version === '26.1123.92249';
     const rspack = Boolean(files.draftChat);
     const routing = rspack ? require('../lib/renderer-1201').checkRouting(files) : null;
+    if (files.questionState) routing.unansweredQuestions = [files.questionState, files.questionSelector, files.questionComposer, files.host]
+        .every(file => file && read(file).includes(require('../lib/questions').marker)) && host.includes('case"codex-tabs-questions":');
     const drafts = rspack ? require('../lib/drafts-1201').checkDrafts(files) : null;
     const command = wrapper.slice(wrapper.indexOf('async function openCodexTab('), wrapper.indexOf('async function addToThread'));
     return {
@@ -63,6 +65,7 @@ function checkBundles(files, wrapperPath) {
             && (drafts?.documentDrafts ?? (draftIdentityApplied(route, 'composer') && draftIdentityApplied(table, 'chatgpt')
             && retainedDraftLookupUsesComposerKey(route, table, path.basename(files.route)))),
         dynamicPanelLabels: host.includes('registerCommand("codexTabs.openDocument",') && host.includes('window.createWebviewPanel(type, "Codex"') && host.includes('panel.iconPath = {id:"codex-tabs-title-only"}'),
+        ...(files.questionState ? { unansweredQuestions: routing.unansweredQuestions } : {}),
         homeRoute: routing?.homeRoute ?? targets.routeHomeKindApplied(route, read(files.predicate), path.dirname(files.route)),
         homeRouteTable: routing?.homeRouteTable ?? table.includes('path:`/Codex`'),
         historyDispatch: routing?.historyDispatch ?? /\.dispatchMessage\(`navigate-in-current-editor-tab`/.test(read(files.navigate)),
