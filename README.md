@@ -8,6 +8,8 @@ This unofficial extension requires the [OpenAI Codex extension](https://marketpl
 
 After a restart, restored tabs can show their saved titles before the Codex interface loads. Opening a restored tab loads its conversation. Once you have opened it, switching tabs keeps the editor in memory so you can return to an unfinished message or attachment.
 
+On Codex **26.1218.51550**, unanswered mid-turn questions stay open when the agent finishes. A ❓ marks conversation tabs with pending questions. Answer in the question panel or choose **Skip** to clear a question. Codex Tabs uses the chat history to reopen pending questions after a reload. It stores question identifiers and skip status locally. It does not copy the question or answer text. To restore the original behavior, turn off `codexTabs.keepUnansweredQuestions` in Cursor settings and run **Developer: Reload Window**.
+
 Each new Codex Tabs home tab has its own draft. To continue an unfinished message after closing its tab, run **Codex Tabs: Reopen Closed Draft** from the Command Palette. Select the draft by its first line. To remove a saved draft, use **Codex Tabs: Delete Closed Draft…** and confirm the selection. If you had an unsent message in the shared home draft before upgrading, you can still find it on the home screen of the native Codex extension.
 
 | Command | macOS shortcut | Action |
