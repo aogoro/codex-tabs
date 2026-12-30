@@ -264,7 +264,7 @@ function codexTabsMethods(ids) {
             const saved = await this.globalState.getStored("codex-tabs.route.v2:" + uriKey);
             if (record.closed) return false;
             const path = typeof saved?.path === "string" ? saved.path : uri.path;
-            this.codexTabsPresent(panel, path, saved?.conversationId, saved?.title, saved?.pending);
+            this.codexTabsPresent(panel, path, saved?.conversationId, saved?.title, saved?.confirmedPending);
             listeners.push(panel.webview.onDidReceiveMessage(message=>{
                 if (message?.type === "codex-tabs-bootstrap-mounted") { mounted = true; schedule(); }
                 if (message?.type === "codex-tabs-bootstrap-retry" && !record.closed) {
@@ -306,7 +306,7 @@ function codexTabsMethods(ids) {
         if (!entry.codexTabsKey) return;
         const value = {path:entry.initialRoute, conversationId:entry.codexTabsThread, hostId:entry.codexTabsHost};
         if (entry.codexTabsLabel) value.title = entry.codexTabsLabel;
-        if (entry.codexTabsPending) value.pending = true;
+        if (entry.codexTabsPending) value.confirmedPending = true;
         const signature = JSON.stringify(value);
         if (entry.codexTabsStored === signature) return entry.codexTabsRouteWrite;
         entry.codexTabsStored = signature;
@@ -1204,9 +1204,9 @@ function patchTabTitles(assetsDir, extensionPath, ids, report, hostOnly = false)
                 const found = parse.exec(method);
                 if (!found) return null;
                 const route = found[1];
-                const init = `this.codexTabsWatchClosedTabs();const __tabsKey="codex-tabs.route.v2:"+${doc}.uri.toString();let ${route}=${ids.parserFn}(${doc}.uri);const __saved=await this.globalState.getStored(__tabsKey);if(${token}?.isCancellationRequested)return;if(${panel}.webview)(this.codexTabsPanelsByView??=new WeakMap()).set(${panel}.webview,${panel});if(__saved&&typeof __saved.path==="string"){const __restored=${ids.parserFn}(${doc}.uri.with({path:__saved.path.split("?")[0],query:__saved.path.includes("?")?__saved.path.slice(__saved.path.indexOf("?")+1):""}));if(__restored)${route}=__restored;}this.codexTabsPresent(${panel},${route}?.path,${route}?.conversationId,__saved?.title??${route}?.routeLabel,__saved?.pending);`;
+                const init = `this.codexTabsWatchClosedTabs();const __tabsKey="codex-tabs.route.v2:"+${doc}.uri.toString();let ${route}=${ids.parserFn}(${doc}.uri);const __saved=await this.globalState.getStored(__tabsKey);if(${token}?.isCancellationRequested)return;if(${panel}.webview)(this.codexTabsPanelsByView??=new WeakMap()).set(${panel}.webview,${panel});if(__saved&&typeof __saved.path==="string"){const __restored=${ids.parserFn}(${doc}.uri.with({path:__saved.path.split("?")[0],query:__saved.path.includes("?")?__saved.path.slice(__saved.path.indexOf("?")+1):""}));if(__restored)${route}=__restored;}this.codexTabsPresent(${panel},${route}?.path,${route}?.conversationId,__saved?.title??${route}?.routeLabel,__saved?.confirmedPending);`;
                 method = replaceLiteral(method, found[0], init);
-                method = replaceLiteral(method, `initialRoute:${route}.path`, `initialRoute:${route}.path,codexTabsKey:__tabsKey,codexTabsDocumentId:${doc}.uri.path==="/Codex"?new URLSearchParams(${doc}.uri.query).get("codexOpen"):undefined,codexTabsThread:${route}.conversationId,codexTabsHost:${route}.hostId??"local",codexTabsTitleSequence:0,codexTabsLabel:__saved?.title,codexTabsPending:__saved?.pending===true`);
+                method = replaceLiteral(method, `initialRoute:${route}.path`, `initialRoute:${route}.path,codexTabsKey:__tabsKey,codexTabsDocumentId:${doc}.uri.path==="/Codex"?new URLSearchParams(${doc}.uri.query).get("codexOpen"):undefined,codexTabsThread:${route}.conversationId,codexTabsHost:${route}.hostId??"local",codexTabsTitleSequence:0,codexTabsLabel:__saved?.title,codexTabsPending:__saved?.confirmedPending===true`);
                 const summary = /let\{summary:([\w$]+)\}=await this\.codexMcpConnection\.getConversationSummary\(([\w$]+)\);/;
                 const summaryMatch = summary.exec(method);
                 if (!summaryMatch) return null;

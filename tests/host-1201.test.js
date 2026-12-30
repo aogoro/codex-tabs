@@ -49,7 +49,8 @@ test('1201 restored managed panel initializes while its metadata request is pend
     const {code} = fixture(t);
     const f = h.runHost(code);
     const uri = h.uri('/Codex', 'codexOpen=draft');
-    f.store.set('codex-tabs.route.v2:' + uri.toString(), {path:'/local/thread', title:'Saved title'});
+    f.context.v.workspace = { getConfiguration: () => ({ get: () => true }) };
+    f.store.set('codex-tabs.route.v2:' + uri.toString(), {path:'/local/thread', title:'Saved title', pending:true});
     let initialize = 0, finish;
     f.instance.codexMcpConnection.request = () => new Promise(resolve => { finish = resolve; });
     f.instance.initializeWebview = async () => { initialize++; };
@@ -102,7 +103,7 @@ test('question badge follows the thread, survives rename and never pollutes save
     assert.equal(panel.title, '❓ A');
     await entry.codexTabsRouteWrite;
     assert.equal(f.store.get('key').title, 'A');
-    assert.equal(f.store.get('key').pending, true);
+    assert.equal(f.store.get('key').confirmedPending, true);
     await f.instance.handleMessage(panel.webview, { type: 'codex-tabs-rendered-title', path: '/local/a', title: 'B' });
     await send(false, 'b');
     await send(false, 'a', 'remote');
@@ -110,7 +111,7 @@ test('question badge follows the thread, survives rename and never pollutes save
     await send(false);
     assert.equal(panel.title, 'B');
     await entry.codexTabsRouteWrite;
-    assert.equal(f.store.get('key').pending, undefined);
+    assert.equal(f.store.get('key').confirmedPending, undefined);
     await send(true);
     await f.instance.codexTabsSetRoute(panel, '/Codex', null);
     assert.equal(panel.title, 'Codex');

@@ -26,6 +26,7 @@ function harness() {
         panels.push(panel);
         return panel;
     } } };
+    v.workspace = { getConfiguration: () => ({ get: () => true }) };
     const { context } = h.load();
     const methods = vm.runInContext('codexTabsMethods({ns:"v",parserFn:"parse",uriFn:"uri"})', context);
     const host = vm.runInNewContext('new (class Host {' + methods + '})()', { v, require, Date: class extends Date { static now() { return now; } }, URLSearchParams, setTimeout(fn, ms) { const timer = { fn, ms }; timers.add(timer); return timer; }, clearTimeout(timer) { timers.delete(timer); } });
@@ -83,6 +84,15 @@ test('restoring many tabs labels them immediately and only mounts stable visible
     f.panels[4].dispose();
     await f.tick(100);
     assert.equal(f.heavy, 1);
+});
+
+test('background tabs restore only badges confirmed by the question panel', async () => {
+    const f = harness();
+    f.store.set(key(1), { path: '/local/a', title: 'Old', pending: true });
+    f.store.set(key(2), { path: '/local/b', title: 'New', confirmedPending: true });
+    for (const n of [1, 2]) await f.host.codexTabsOpenDocument(uri(n), { slot: n, restore: true });
+    assert.deepEqual(f.panels.map(panel => panel.title), ['Old', '❓ New']);
+    assert.equal(f.heavy, 0);
 });
 
 test('mount gate requires both bootstrap and current visibility', async () => {

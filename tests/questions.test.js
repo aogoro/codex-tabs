@@ -11,7 +11,7 @@ function setup(storage = new Map(), enabled = true) {
         getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key),
     }));
     const events = [], opened = [], values = new Map();
-    const env = { latest, selected: null };
+    const env = { latest, selected: null, history: 'enabled' };
     const state = { A: 'selected', T: 'value', f(scope, item) { opened.push(item.itemId); env.selected = item; } };
     const history = { w: 'enabled', _: 'hydrate' };
     const selectors = { U: 'pending', W: 'visible' };
@@ -19,7 +19,7 @@ function setup(storage = new Map(), enabled = true) {
     const bus = { dispatchMessage(type, data) { events.push([type, data]); } };
     const get = (atom, key) => {
         switch (atom) {
-        case 'enabled': return 'enabled';
+        case 'enabled': return env.history;
         case 'summary': return { unansweredAsyncQuestions: env.latest };
         case 'selected': return env.selected;
         case 'value': return values.get(key.itemId);
@@ -37,6 +37,46 @@ function setup(storage = new Map(), enabled = true) {
     const add = id => values.set(id, { question: { title: 'Private question' }, submission: { phase: 'unanswered', answer: null } });
     return { start, add, env, values, events, opened, store, storage };
 }
+
+test('a stale history key never marks the tab, even after a real question is answered', async () => {
+    const f = setup();
+    f.env.latest = { entityKey: 'turn:1', questionIds: ['old'] };
+    f.start()();
+    const reload = setup(f.storage);
+    reload.env.latest = null;
+    reload.start();
+    assert.equal(reload.events.at(-1)[1].pending, false);
+    reload.env.latest = { entityKey: 'turn:2', questionIds: ['new'] };
+    reload.add('new');
+    reload.env.tick();
+    await Promise.resolve();
+    assert.deepEqual(reload.opened, ['new']);
+    reload.values.get('new').submission = { phase: 'answered', answer: 'Reply' };
+    reload.env.tick();
+    assert.deepEqual(reload.events.map(([, data]) => data.pending), [false, true, false]);
+    assert.deepEqual(reload.store.candidates(thread, null).map(item => item.itemId), ['old']);
+});
+
+test('a restored question must be actionable and can return after delayed history loading', async () => {
+    const f = setup();
+    f.add('q1');
+    f.start()();
+    const reload = setup(f.storage);
+    reload.env.latest = null;
+    reload.start();
+    assert.equal(reload.events.at(-1)[1].pending, false);
+    reload.add('q1');
+    reload.env.tick();
+    await Promise.resolve();
+    assert.deepEqual(reload.opened, ['q1']);
+    reload.values.get('q1').submission.phase = 'sending';
+    reload.env.tick();
+    reload.values.get('q1').submission.phase = 'unanswered';
+    reload.env.tick();
+    reload.env.history = 'disabled';
+    reload.env.tick();
+    assert.deepEqual(reload.events.map(([, data]) => data.pending), [false, true, false, true, false]);
+});
 
 test('reopens after hydration, tracks questions across turns, then clears on answer and skip', async () => {
     const f = setup();
@@ -98,6 +138,7 @@ test('does not open after unmount, when disabled, or after manual minimize', asy
     f.env.tick(); f.env.selected = null; f.env.tick();
     await Promise.resolve();
     assert.deepEqual(f.opened, ['q1']);
+    assert.equal(f.events.at(-1)[1].pending, true);
 });
 
 test('malformed or inaccessible storage cannot break the question panel', () => {
